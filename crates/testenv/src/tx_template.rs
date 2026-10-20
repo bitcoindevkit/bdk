@@ -140,6 +140,11 @@ pub struct TxTemplateEnv<A> {
 /// This is the main entry point for using transaction templates in tests.
 /// It handles txid generation, outpoint wiring, anchor insertion, and last-seen
 /// timestamps automatically.
+///
+/// # Panics
+///
+/// Panics if two templates share a `tx_name`, since later [`TxInTemplate::PrevTx`]
+/// references would resolve to the wrong transaction.
 pub fn init_graph<A: Anchor>(
     tx_templates: impl IntoIterator<Item = TxTemplate<A>>,
 ) -> TxTemplateEnv<A> {
@@ -222,7 +227,11 @@ pub fn init_graph<A: Anchor>(
         if tx_tmp.assume_canonical {
             canonicalization_params.assume_canonical.push(txid);
         }
-        txids.insert(tx_tmp.tx_name, txid);
+        assert!(
+            txids.insert(tx_tmp.tx_name, txid).is_none(),
+            "duplicate tx_name: {}",
+            tx_tmp.tx_name
+        );
         indexer.scan(&tx);
         let _ = tx_graph.insert_tx(tx);
         for anchor in tx_tmp.anchors.iter() {
@@ -237,5 +246,17 @@ pub fn init_graph<A: Anchor>(
         indexer,
         txids,
         canonicalization_params,
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+    use bdk_chain::BlockId;
+
+    #[test]
+    #[should_panic(expected = "duplicate tx_name")]
+    fn init_graph_panics_on_duplicate_tx_name() {
+        init_graph::<BlockId>([TxTemplate::new("a"), TxTemplate::new("a")]);
     }
 }
