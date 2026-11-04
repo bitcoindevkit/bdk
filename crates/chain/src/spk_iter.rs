@@ -116,6 +116,8 @@ where
             .descriptor
             .borrow()
             .derived_descriptor(&self.secp, self.next_index)
+            // `new_with_range` caps `end` at `BIP32_MAX_INDEX + 1`, and `next_index < end`,
+            // so the derivation index is in the non hardened range.
             .expect("the descriptor cannot need hardened derivation")
             .script_pubkey();
         let output = (self.next_index, script);
