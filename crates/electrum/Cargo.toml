@@ -19,6 +19,8 @@ electrum-client = { version = "0.24.0", features = [ "proxy" ], default-features
 
 [dev-dependencies]
 bdk_testenv = { path = "../testenv" }
+# `calls_made`, to count requests in tests.
+electrum-client = { version = "0.24.0", features = ["debug-calls"], default-features = false }
 bdk_chain = { path = "../chain" }
 criterion = { version = "0.7" }
 

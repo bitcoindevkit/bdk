@@ -17,6 +17,13 @@ use std::sync::{Arc, Mutex};
 /// We include a chain suffix of a certain length for the purpose of robustness.
 const CHAIN_SUFFIX_LENGTH: u32 = 8;
 
+/// Maximum number of transactions requested in one `blockchain.transaction.get` batch.
+///
+/// Batches remove one round trip per transaction. They are kept below 50 because Fulcrum, by
+/// default (`bitcoind_throttle`), pauses a client for at least 200 ms once it has 50 outstanding
+/// requests that hit bitcoind, which `blockchain.transaction.get` does.
+const TX_BATCH_SIZE: usize = 40;
+
 /// Wrapper around an [`electrum_client::ElectrumApi`] which includes an internal in-memory
 /// transaction cache to avoid re-fetching already downloaded transactions.
 #[derive(Debug)]
@@ -92,6 +99,40 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         self.tx_cache.lock().unwrap().insert(txid, Arc::clone(&tx));
 
         Ok(tx)
+    }
+
+    /// Fetch the transactions of `txids` that are not cached yet, [`TX_BATCH_SIZE`] per batch
+    /// request.
+    ///
+    /// Every returned transaction is checked against the txid it was requested for before it is
+    /// cached. Afterwards [`fetch_tx`](Self::fetch_tx) returns each of them without a request.
+    ///
+    /// On error nothing of the failed batch request is cached, except when a returned transaction
+    /// does not match its txid: the transactions of that batch checked before it stay cached.
+    fn batch_fetch_txs(&self, txids: impl IntoIterator<Item = Txid>) -> Result<(), Error> {
+        let missing: Vec<Txid> = {
+            let tx_cache = self.tx_cache.lock().unwrap();
+            let mut seen = HashSet::new();
+            txids
+                .into_iter()
+                .filter(|txid| !tx_cache.contains_key(txid) && seen.insert(*txid))
+                .collect()
+        };
+        for chunk in missing.chunks(TX_BATCH_SIZE) {
+            let txs = self.inner.batch_transaction_get(chunk)?;
+            check_batch_len("batch_transaction_get", chunk.len(), txs.len())?;
+            let mut tx_cache = self.tx_cache.lock().unwrap();
+            for (&txid, tx) in chunk.iter().zip(txs) {
+                let returned_txid = tx.compute_txid();
+                if returned_txid != txid {
+                    return Err(Error::Message(format!(
+                        "electrum server returned transaction with unexpected txid: expected {txid}, got {returned_txid}"
+                    )));
+                }
+                tx_cache.insert(txid, Arc::new(tx));
+            }
+        }
+        Ok(())
     }
 
     /// Broadcasts a transaction to the network.
@@ -316,6 +357,8 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
                 .batch_script_get_history(spks.iter().map(|(_, s)| s.spk.as_script()))?;
             check_batch_len("batch_script_get_history", spks.len(), spk_histories.len())?;
 
+            let mut txids = Vec::new();
+            let mut reached_stop_gap = false;
             for ((spk_index, spk), spk_history) in spks.into_iter().zip(spk_histories) {
                 let beyond_revealed = last_revealed.is_none_or(|lr| spk_index > lr);
 
@@ -325,7 +368,8 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
                 } else if beyond_revealed {
                     unused_spk_count = unused_spk_count.saturating_add(1);
                     if unused_spk_count >= stop_gap {
-                        return Ok(last_active_index);
+                        reached_stop_gap = true;
+                        break;
                     }
                 }
 
@@ -341,7 +385,7 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
                 );
 
                 for tx_res in spk_history {
-                    tx_update.txs.push(self.fetch_tx(tx_res.tx_hash)?);
+                    txids.push(tx_res.tx_hash);
                     match tx_res.height.try_into() {
                         // Returned heights 0 & -1 are reserved for unconfirmed txs.
                         Ok(height) if height > 0 => {
@@ -352,6 +396,16 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
                         }
                     }
                 }
+            }
+
+            // The transactions of the scripts processed above, in batch requests instead of one
+            // request each.
+            self.batch_fetch_txs(txids.iter().copied())?;
+            for txid in txids {
+                tx_update.txs.push(self.fetch_tx(txid)?);
+            }
+            if reached_stop_gap {
+                return Ok(last_active_index);
             }
         }
     }
@@ -647,6 +701,13 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         &self,
         tx_update: &mut TxUpdate<ConfirmationBlockTime>,
     ) -> Result<(), Error> {
+        self.batch_fetch_txs(
+            tx_update
+                .txs
+                .iter()
+                .filter(|tx| !tx.is_coinbase())
+                .flat_map(|tx| tx.input.iter().map(|vin| vin.previous_output.txid)),
+        )?;
         let mut no_dup = HashSet::<Txid>::new();
         for tx in &tx_update.txs {
             if !tx.is_coinbase() && no_dup.insert(tx.compute_txid()) {
@@ -822,6 +883,50 @@ mod test {
 
         // Ensure that the txouts are empty.
         assert_eq!(tx_update.txouts, BTreeMap::default());
+    }
+
+    /// A transaction of a script that comes after the stop gap, in the same batch of scripts, is
+    /// not fetched: the scan stops before that script, as it did when transactions were fetched one
+    /// by one.
+    #[cfg(feature = "default")]
+    #[test]
+    fn test_full_scan_does_not_fetch_beyond_stop_gap() -> anyhow::Result<()> {
+        use bdk_core::spk_client::FullScanRequest;
+
+        let env = TestEnv::new()?;
+        let client = BdkElectrumClient::new(electrum_client::Client::new(
+            env.electrsd.electrum_url.as_str(),
+        )?);
+        // Scripts 0..5; 0 and 4 receive a payment, 1..=3 stay empty. With a stop gap of 2 the scan
+        // stops at script 2, and script 4 is in the same batch (batch size 10).
+        let addresses = (0..5)
+            .map(|_| env.rpc_client().new_address())
+            .collect::<Result<Vec<_>, _>>()?;
+        let spks: Vec<ScriptBuf> = addresses.iter().map(|a| a.script_pubkey()).collect();
+        env.mine_blocks(101, None)?;
+        let paid_0 = env.send(&addresses[0], Amount::from_sat(10_000))?;
+        let beyond_gap = env.send(&addresses[4], Amount::from_sat(10_000))?;
+        env.mine_blocks(1, None)?;
+        env.wait_until_electrum_tip_syncs_with_bitcoind(Duration::from_secs(6))?;
+
+        let request = FullScanRequest::builder().spks_for_keychain(
+            0u32,
+            spks.into_iter().enumerate().map(|(i, s)| (i as u32, s)),
+        );
+        let response = client.full_scan(request, 2, 10, false)?;
+
+        let txids: Vec<_> = response
+            .tx_update
+            .txs
+            .iter()
+            .map(|tx| tx.compute_txid())
+            .collect();
+        assert_eq!(txids, vec![paid_0]);
+        assert!(
+            !client.tx_cache.lock().unwrap().contains_key(&beyond_gap),
+            "the transaction of a script after the stop gap was fetched"
+        );
+        Ok(())
     }
 
     #[cfg(feature = "default")]
