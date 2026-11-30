@@ -1,10 +1,12 @@
 [advisories]
 ignore = [
-    # Dev-dependency only: zip 0.6 is pulled via electrsd/bitcoind for test fixtures
-    "RUSTSEC-2026-0367",
-    "RUSTSEC-2026-0368",
-    "RUSTSEC-2026-0369",
-    "RUSTSEC-2026-0429",
-    "RUSTSEC-2026-0545",
-    "RUSTSEC-2026-0548",
+    # Dev-dependency only: zip 0.6 is pulled via electrsd/bitcoind for test fixtures.
+    # Remove these ignores when upgrading electrsd/bitcoind to 0.43+; that bump
+    # also requires preserving the corepc_client re-export in bdk_testenv.
+    "RUSTSEC-2026-0367", # Remove with the electrsd/bitcoind 0.43+ upgrade.
+    "RUSTSEC-2026-0368", # Remove with the electrsd/bitcoind 0.43+ upgrade.
+    "RUSTSEC-2026-0369", # Remove with the electrsd/bitcoind 0.43+ upgrade.
+    "RUSTSEC-2026-0429", # Remove with the electrsd/bitcoind 0.43+ upgrade.
+    "RUSTSEC-2026-0545", # Remove with the electrsd/bitcoind 0.43+ upgrade.
+    "RUSTSEC-2026-0548", # Remove with the electrsd/bitcoind 0.43+ upgrade.
 ]
