@@ -403,46 +403,34 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
         for (outpoint, spk, tx) in ops_spks_txs {
             if let Some(spk_history) = spk_map.get(&spk) {
                 let mut has_residing = false; // tx in which the outpoint resides
-                let mut has_spending = false; // tx that spends the outpoint
 
                 for res in spk_history {
-                    if has_residing && has_spending {
-                        break;
-                    }
-
-                    if !has_residing && res.tx_hash == outpoint.txid {
+                    let matched_tx = if !has_residing && res.tx_hash == outpoint.txid {
                         has_residing = true;
-                        tx_update.txs.push(Arc::clone(&tx));
-                        match res.height.try_into() {
-                            // Returned heights 0 & -1 are reserved for unconfirmed txs.
-                            Ok(height) if height > 0 => {
-                                pending_anchors.push((res.tx_hash, height));
-                            }
-                            _ => {
-                                tx_update.seen_ats.insert((res.tx_hash, start_time));
-                            }
-                        }
-                    }
-
-                    if !has_spending && res.tx_hash != outpoint.txid {
+                        Arc::clone(&tx)
+                    } else if res.tx_hash != outpoint.txid {
                         let res_tx = self.fetch_tx(res.tx_hash)?;
                         // we exclude txs/anchors that do not spend our specified outpoint(s)
-                        has_spending = res_tx
+                        if !res_tx
                             .input
                             .iter()
-                            .any(|txin| txin.previous_output == outpoint);
-                        if !has_spending {
+                            .any(|txin| txin.previous_output == outpoint)
+                        {
                             continue;
                         }
-                        tx_update.txs.push(Arc::clone(&res_tx));
-                        match res.height.try_into() {
-                            // Returned heights 0 & -1 are reserved for unconfirmed txs.
-                            Ok(height) if height > 0 => {
-                                pending_anchors.push((res.tx_hash, height));
-                            }
-                            _ => {
-                                tx_update.seen_ats.insert((res.tx_hash, start_time));
-                            }
+                        res_tx
+                    } else {
+                        continue;
+                    };
+
+                    tx_update.txs.push(matched_tx);
+                    match res.height.try_into() {
+                        // Returned heights 0 & -1 are reserved for unconfirmed txs.
+                        Ok(height) if height > 0 => {
+                            pending_anchors.push((res.tx_hash, height));
+                        }
+                        _ => {
+                            tx_update.seen_ats.insert((res.tx_hash, start_time));
                         }
                     }
                 }
@@ -912,5 +900,274 @@ mod test {
         assert!(cache.get(&(txid, new_hash)).is_some());
 
         Ok(())
+    }
+
+    #[test]
+    fn test_populate_with_outpoints_includes_conflicting_spends() {
+        use bdk_core::bitcoin::{
+            absolute::LockTime, consensus::serialize, transaction::Version, Script, TxOut, Txid,
+        };
+        use bdk_core::collections::{HashMap, HashSet};
+        use core::borrow::Borrow;
+        use electrum_client::{
+            Batch, GetBalanceRes, GetHeadersRes, GetHistoryRes, GetMerkleRes, ListUnspentRes,
+            Param, RawHeaderNotification, ScriptStatus, ServerFeaturesRes, TxidFromPosRes,
+        };
+
+        struct MockElectrum {
+            txs: HashMap<Txid, Transaction>,
+            histories: HashMap<ScriptBuf, Vec<GetHistoryRes>>,
+        }
+
+        impl ElectrumApi for MockElectrum {
+            fn raw_call(
+                &self,
+                _: &str,
+                _: impl IntoIterator<Item = Param>,
+            ) -> Result<serde_json::Value, ElectrumError> {
+                unimplemented!()
+            }
+            fn batch_call(&self, _: &Batch) -> Result<Vec<serde_json::Value>, ElectrumError> {
+                unimplemented!()
+            }
+            fn block_headers_subscribe_raw(&self) -> Result<RawHeaderNotification, ElectrumError> {
+                unimplemented!()
+            }
+            fn block_headers_pop_raw(
+                &self,
+            ) -> Result<Option<RawHeaderNotification>, ElectrumError> {
+                unimplemented!()
+            }
+            fn block_header_raw(&self, _: usize) -> Result<Vec<u8>, ElectrumError> {
+                unimplemented!()
+            }
+            fn block_headers(&self, _: usize, _: usize) -> Result<GetHeadersRes, ElectrumError> {
+                unimplemented!()
+            }
+            fn estimate_fee(&self, _: usize) -> Result<f64, ElectrumError> {
+                unimplemented!()
+            }
+            fn relay_fee(&self) -> Result<f64, ElectrumError> {
+                unimplemented!()
+            }
+            fn script_subscribe(&self, _: &Script) -> Result<Option<ScriptStatus>, ElectrumError> {
+                unimplemented!()
+            }
+            fn batch_script_subscribe<'s, I>(
+                &self,
+                _: I,
+            ) -> Result<Vec<Option<ScriptStatus>>, ElectrumError>
+            where
+                I: IntoIterator + Clone,
+                I::Item: Borrow<&'s Script>,
+            {
+                unimplemented!()
+            }
+            fn script_unsubscribe(&self, _: &Script) -> Result<bool, ElectrumError> {
+                unimplemented!()
+            }
+            fn script_pop(&self, _: &Script) -> Result<Option<ScriptStatus>, ElectrumError> {
+                unimplemented!()
+            }
+            fn script_get_balance(&self, _: &Script) -> Result<GetBalanceRes, ElectrumError> {
+                unimplemented!()
+            }
+            fn batch_script_get_balance<'s, I>(
+                &self,
+                _: I,
+            ) -> Result<Vec<GetBalanceRes>, ElectrumError>
+            where
+                I: IntoIterator + Clone,
+                I::Item: Borrow<&'s Script>,
+            {
+                unimplemented!()
+            }
+            fn script_get_history(&self, _: &Script) -> Result<Vec<GetHistoryRes>, ElectrumError> {
+                unimplemented!()
+            }
+            fn batch_script_get_history<'s, I>(
+                &self,
+                scripts: I,
+            ) -> Result<Vec<Vec<GetHistoryRes>>, ElectrumError>
+            where
+                I: IntoIterator + Clone,
+                I::Item: Borrow<&'s Script>,
+            {
+                Ok(scripts
+                    .into_iter()
+                    .map(|s| self.histories.get(*s.borrow()).cloned().unwrap_or_default())
+                    .collect())
+            }
+            fn script_list_unspent(
+                &self,
+                _: &Script,
+            ) -> Result<Vec<ListUnspentRes>, ElectrumError> {
+                unimplemented!()
+            }
+            fn batch_script_list_unspent<'s, I>(
+                &self,
+                _: I,
+            ) -> Result<Vec<Vec<ListUnspentRes>>, ElectrumError>
+            where
+                I: IntoIterator + Clone,
+                I::Item: Borrow<&'s Script>,
+            {
+                unimplemented!()
+            }
+            fn transaction_get_raw(&self, txid: &Txid) -> Result<Vec<u8>, ElectrumError> {
+                self.txs
+                    .get(txid)
+                    .map(serialize)
+                    .ok_or_else(|| ElectrumError::Message(format!("missing tx {txid}")))
+            }
+            fn batch_transaction_get_raw<'t, I>(&self, _: I) -> Result<Vec<Vec<u8>>, ElectrumError>
+            where
+                I: IntoIterator + Clone,
+                I::Item: Borrow<&'t Txid>,
+            {
+                unimplemented!()
+            }
+            fn batch_block_header_raw<I>(&self, _: I) -> Result<Vec<Vec<u8>>, ElectrumError>
+            where
+                I: IntoIterator + Clone,
+                I::Item: Borrow<u32>,
+            {
+                unimplemented!()
+            }
+            fn batch_estimate_fee<I>(&self, _: I) -> Result<Vec<f64>, ElectrumError>
+            where
+                I: IntoIterator + Clone,
+                I::Item: Borrow<usize>,
+            {
+                unimplemented!()
+            }
+            fn transaction_broadcast_raw(&self, _: &[u8]) -> Result<Txid, ElectrumError> {
+                unimplemented!()
+            }
+            fn transaction_get_merkle(
+                &self,
+                _: &Txid,
+                _: usize,
+            ) -> Result<GetMerkleRes, ElectrumError> {
+                unimplemented!()
+            }
+            fn batch_transaction_get_merkle<I>(
+                &self,
+                _: I,
+            ) -> Result<Vec<GetMerkleRes>, ElectrumError>
+            where
+                I: IntoIterator + Clone,
+                I::Item: Borrow<(Txid, usize)>,
+            {
+                unimplemented!()
+            }
+            fn txid_from_pos(&self, _: usize, _: usize) -> Result<Txid, ElectrumError> {
+                unimplemented!()
+            }
+            fn txid_from_pos_with_merkle(
+                &self,
+                _: usize,
+                _: usize,
+            ) -> Result<TxidFromPosRes, ElectrumError> {
+                unimplemented!()
+            }
+            fn server_features(&self) -> Result<ServerFeaturesRes, ElectrumError> {
+                unimplemented!()
+            }
+            fn ping(&self) -> Result<(), ElectrumError> {
+                unimplemented!()
+            }
+        }
+
+        let spk = ScriptBuf::new_op_return(b"test-outpoint");
+        let funding_tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(10_000),
+                script_pubkey: spk.clone(),
+            }],
+        };
+        let funding_txid = funding_tx.compute_txid();
+        let outpoint = OutPoint::new(funding_txid, 0);
+
+        let spend_1 = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::from_consensus(1),
+            input: vec![TxIn {
+                previous_output: outpoint,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(9_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let spend_1_txid = spend_1.compute_txid();
+
+        let spend_2 = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::from_consensus(2),
+            input: vec![TxIn {
+                previous_output: outpoint,
+                ..Default::default()
+            }],
+            output: vec![TxOut {
+                value: Amount::from_sat(8_000),
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let spend_2_txid = spend_2.compute_txid();
+
+        let mut txs = HashMap::new();
+        txs.insert(funding_txid, funding_tx);
+        txs.insert(spend_1_txid, spend_1);
+        txs.insert(spend_2_txid, spend_2);
+
+        let mut histories = HashMap::new();
+        histories.insert(
+            spk,
+            vec![
+                GetHistoryRes {
+                    height: 0,
+                    tx_hash: funding_txid,
+                    fee: None,
+                },
+                GetHistoryRes {
+                    height: 0,
+                    tx_hash: spend_1_txid,
+                    fee: None,
+                },
+                GetHistoryRes {
+                    height: 0,
+                    tx_hash: spend_2_txid,
+                    fee: None,
+                },
+            ],
+        );
+
+        let client = BdkElectrumClient::new(MockElectrum { txs, histories });
+        let mut tx_update = TxUpdate::default();
+        let mut pending_anchors = Vec::new();
+        let start_time = 1_700_000_000;
+
+        client
+            .populate_with_outpoints(
+                start_time,
+                &mut tx_update,
+                core::iter::once(outpoint),
+                &mut pending_anchors,
+            )
+            .unwrap();
+
+        let got_txids: HashSet<Txid> = tx_update.txs.iter().map(|tx| tx.compute_txid()).collect();
+        assert!(got_txids.contains(&funding_txid));
+        assert!(got_txids.contains(&spend_1_txid));
+        assert!(got_txids.contains(&spend_2_txid));
+        assert!(tx_update.seen_ats.contains(&(funding_txid, start_time)));
+        assert!(tx_update.seen_ats.contains(&(spend_1_txid, start_time)));
+        assert!(tx_update.seen_ats.contains(&(spend_2_txid, start_time)));
+        assert!(pending_anchors.is_empty());
     }
 }
