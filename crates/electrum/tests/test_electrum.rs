@@ -1058,3 +1058,95 @@ fn test_zero_batch_size() -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+/// Check the transaction batch boundary and cache hits for both histories and previous outputs.
+#[test]
+fn test_full_scan_fetches_txs_in_batches() -> anyhow::Result<()> {
+    const TXS: usize = 41;
+    let env = TestEnv::new()?;
+    let rpc = env.rpc_client();
+    let spk = get_test_spk();
+    let address = Address::from_script(&spk, bdk_chain::bitcoin::Network::Regtest)?;
+
+    // Spend a different mature coinbase for each payment so that 41 parents are missing too.
+    env.mine_blocks(100 + TXS, None)?;
+    let mut expected = HashSet::new();
+    for coin in rpc.list_unspent()?.0.into_iter().take(TXS) {
+        let coin = coin.into_model()?;
+        let input = Input {
+            txid: coin.txid,
+            vout: u64::from(coin.vout),
+            sequence: None,
+        };
+        let output = Output::new(address.clone(), coin.amount - Amount::from_sat(1_000));
+        let unsigned = rpc
+            .create_raw_transaction(&[input], &[output])?
+            .into_model()?
+            .0;
+        let signed = rpc
+            .sign_raw_transaction_with_wallet(&unsigned)?
+            .into_model()?
+            .tx;
+        expected.insert(rpc.send_raw_transaction(&signed)?.txid()?);
+    }
+    assert_eq!(expected.len(), TXS);
+    env.mine_blocks(1, None)?;
+    env.wait_until_electrum_tip_syncs_with_bitcoind(Duration::from_secs(6))?;
+
+    let new_client =
+        || electrum_client::Client::new(&env.electrsd.electrum_url).map(BdkElectrumClient::new);
+    // Both entries report the same history. Keep both in the update and fetch each txid once.
+    let scan = |client: &BdkElectrumClient<electrum_client::Client>| {
+        let request = FullScanRequest::builder()
+            .spks_for_keychain(0u32, [(0, spk.clone()), (1, spk.clone())]);
+        let before = client.inner.calls_made()?;
+        let response = client.full_scan(request, 3, 5, true)?;
+        Ok::<_, electrum_client::Error>((response, client.inner.calls_made()? - before))
+    };
+    // Each fresh client also needs one history call, one header call and one merkle-proof call.
+    const METADATA_CALLS: usize = 3;
+    let client = new_client()?;
+    let (response, calls) = scan(&client)?;
+    assert_eq!(calls, METADATA_CALLS + 4, "41 transactions and 41 parents");
+    let txs = &response.tx_update.txs;
+    assert_eq!(txs.len(), 2 * TXS);
+    assert_eq!(
+        txs.iter()
+            .map(|tx| tx.compute_txid())
+            .collect::<HashSet<_>>(),
+        expected
+    );
+    let mut parents = Vec::new();
+    let mut seen = HashSet::new();
+    let mut children = Vec::new();
+    for tx in txs {
+        if seen.insert(tx.compute_txid()) {
+            children.push(tx.clone());
+            let prevout = tx.input[0].previous_output;
+            let parent = client.fetch_tx(prevout.txid)?;
+            assert_eq!(
+                response.tx_update.txouts[&prevout],
+                parent.output[prevout.vout as usize]
+            );
+            parents.push(parent);
+        }
+    }
+
+    // Leave 40 histories or 40 parents missing, then prefill the entire transaction cache.
+    for (cached_children, cached_parents, tx_calls) in [(1, TXS, 1), (TXS, 1, 1), (TXS, TXS, 0)] {
+        let warm = new_client()?;
+        warm.populate_tx_cache(children[..cached_children].iter().cloned());
+        warm.populate_tx_cache(parents[..cached_parents].iter().cloned());
+        let (other, calls) = scan(&warm)?;
+        assert_eq!(
+            calls,
+            METADATA_CALLS + tx_calls,
+            "cached {cached_children} children, {cached_parents} parents"
+        );
+        assert_eq!(other.tx_update.txs, response.tx_update.txs);
+        assert_eq!(other.tx_update.txouts, response.tx_update.txouts);
+        assert_eq!(other.tx_update.anchors, response.tx_update.anchors);
+        assert_eq!(other.last_active_indices, response.last_active_indices);
+    }
+    Ok(())
+}
