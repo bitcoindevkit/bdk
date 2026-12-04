@@ -66,6 +66,8 @@ pub use indexer::keychain_txout;
 pub use spk_iter::*;
 #[cfg(feature = "rusqlite")]
 pub mod rusqlite_impl;
+#[cfg(feature = "rusqlite")]
+mod sqlite_schema;
 
 pub extern crate bdk_core;
 pub use bdk_core::*;
