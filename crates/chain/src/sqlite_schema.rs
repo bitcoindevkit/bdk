@@ -1,7 +1,8 @@
-//! Table names and schemas of the SQLite persistence layout.
+//! Table names and schemas shared by the SQLite persistence backends.
 //!
-//! These are kept apart from [`rusqlite_impl`](crate::rusqlite_impl) so that they do not depend on
-//! the crate used to talk to SQLite.
+//! Both [`rusqlite_impl`](crate::rusqlite_impl) and
+//! [`sqlite_thin_impl`](crate::sqlite_thin_impl) read and write the same database layout, so a
+//! database written by one backend can be opened by the other.
 
 use crate::*;
 use alloc::string::String;
