@@ -4,6 +4,8 @@ use crate::*;
 // `sqlite_common.rs` is written against `sql` (as `super::sql`); this picks the crate it uses here.
 use rusqlite as sql;
 
+// Also compiled by `sqlite_thin_impl`, against `sqlite_thin`.
+#[allow(clippy::duplicate_mod)]
 #[path = "sqlite_common.rs"]
 mod common;
 

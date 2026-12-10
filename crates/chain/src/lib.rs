@@ -66,8 +66,10 @@ pub use indexer::keychain_txout;
 pub use spk_iter::*;
 #[cfg(feature = "rusqlite")]
 pub mod rusqlite_impl;
-#[cfg(feature = "rusqlite")]
+#[cfg(any(feature = "rusqlite", feature = "sqlite-thin"))]
 mod sqlite_schema;
+#[cfg(feature = "sqlite-thin")]
+pub mod sqlite_thin_impl;
 
 pub extern crate bdk_core;
 pub use bdk_core::*;
@@ -79,6 +81,8 @@ extern crate alloc;
 pub extern crate rusqlite;
 #[cfg(feature = "serde")]
 pub extern crate serde;
+#[cfg(feature = "sqlite-thin")]
+pub extern crate sqlite_thin;
 
 #[cfg(feature = "std")]
 #[macro_use]
