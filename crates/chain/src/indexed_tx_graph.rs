@@ -161,14 +161,17 @@ where
         &mut self,
         tx_graph_changeset: &tx_graph::ChangeSet<A>,
     ) -> I::ChangeSet {
-        let mut changeset = I::ChangeSet::default();
-        for added_tx in &tx_graph_changeset.txs {
-            changeset.merge(self.index.index_tx(added_tx));
-        }
-        for (&added_outpoint, added_txout) in &tx_graph_changeset.txouts {
-            changeset.merge(self.index.index_txout(added_outpoint, added_txout));
-        }
-        changeset
+        let txs: Vec<&Transaction> = tx_graph_changeset
+            .txs
+            .iter()
+            .map(|tx| tx.as_ref())
+            .collect();
+        let txouts: Vec<(OutPoint, &TxOut)> = tx_graph_changeset
+            .txouts
+            .iter()
+            .map(|(op, txo)| (*op, txo))
+            .collect();
+        self.index.index_txs(&txs, &txouts)
     }
 
     /// Apply an `update` directly.
@@ -267,9 +270,8 @@ where
             .collect::<Vec<_>>();
 
         let mut indexer = I::ChangeSet::default();
-        for (tx, _) in &txs {
-            indexer.merge(self.index.index_tx(tx));
-        }
+        let tx_refs: Vec<&Transaction> = txs.iter().map(|(tx, _)| tx.as_ref()).collect();
+        indexer.merge(self.index.index_txs(&tx_refs, &[]));
 
         let mut tx_graph = tx_graph::ChangeSet::default();
         for (tx, anchors) in txs {
@@ -310,9 +312,8 @@ where
             .collect::<Vec<_>>();
 
         let mut indexer = I::ChangeSet::default();
-        for (tx, _) in &txs {
-            indexer.merge(self.index.index_tx(tx));
-        }
+        let tx_refs: Vec<&Transaction> = txs.iter().map(|(tx, _)| tx.as_ref()).collect();
+        indexer.merge(self.index.index_txs(&tx_refs, &[]));
 
         let graph = self.graph.batch_insert_unconfirmed(
             txs.into_iter()
@@ -378,8 +379,9 @@ where
             height,
         };
         let mut changeset = ChangeSet::<A, I::ChangeSet>::default();
+        let tx_refs: Vec<&Transaction> = block.txdata.iter().collect();
+        changeset.indexer.merge(self.index.index_txs(&tx_refs, &[]));
         for (tx_pos, tx) in block.txdata.iter().enumerate() {
-            changeset.indexer.merge(self.index.index_tx(tx));
             if self.is_tx_or_conflict_relevant(tx) {
                 let txid = tx.compute_txid();
                 let anchor = TxPosInBlock {
