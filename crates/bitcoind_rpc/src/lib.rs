@@ -174,6 +174,15 @@ where
     ///
     /// The txid does not commit to witness data, so this check does not detect a transaction
     /// served with altered witnesses.
+    ///
+    /// # Previous outputs
+    ///
+    /// Mempool transactions are emitted without the outputs they spend. `bdk_chain` verifies the
+    /// inputs of unconfirmed transactions against the previous outputs it knows, and a transaction
+    /// that spends a taproot output is not canonical until all of its previous outputs are known
+    /// (or until it confirms). Transactions that only spend your own outputs are not affected. For
+    /// others, insert the missing previous outputs into the transaction graph. See
+    /// `bdk_chain::tx_verify`.
     pub fn mempool_at(&mut self, sync_time: u64) -> Result<MempoolEvent, bitcoincore_rpc::Error> {
         let client = &*self.client;
 

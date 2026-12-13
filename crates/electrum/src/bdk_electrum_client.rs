@@ -115,7 +115,9 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
     ///   calculating the fee on a transaction if your wallet does not own the inputs. Methods like
     ///   [`Wallet.calculate_fee`] and [`Wallet.calculate_fee_rate`] will return a
     ///   [`CalculateFeeError::MissingTxOut`] error if those `TxOut`s are not present in the
-    ///   transaction graph.
+    ///   transaction graph. Previous `TxOut`s are also needed to verify unconfirmed transactions
+    ///   that spend taproot outputs: without all of them, such a transaction is not canonical until
+    ///   it confirms. See `bdk_chain::tx_verify`.
     ///
     /// [`bdk_chain`]: ../bdk_chain/index.html
     /// [`CalculateFeeError::MissingTxOut`]: ../bdk_chain/tx_graph/enum.CalculateFeeError.html#variant.MissingTxOut
@@ -201,7 +203,9 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
     ///   calculating the fee on a transaction if your wallet does not own the inputs. Methods like
     ///   [`Wallet.calculate_fee`] and [`Wallet.calculate_fee_rate`] will return a
     ///   [`CalculateFeeError::MissingTxOut`] error if those `TxOut`s are not present in the
-    ///   transaction graph.
+    ///   transaction graph. Previous `TxOut`s are also needed to verify unconfirmed transactions
+    ///   that spend taproot outputs: without all of them, such a transaction is not canonical until
+    ///   it confirms. See `bdk_chain::tx_verify`.
     ///
     /// If the scripts to sync are unknown, such as when restoring or importing a keychain that
     /// may include scripts that have been used, use [`full_scan`] with the keychain.
