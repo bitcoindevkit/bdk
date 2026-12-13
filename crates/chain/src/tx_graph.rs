@@ -495,6 +495,29 @@ impl<A> TxGraph<A> {
     }
 }
 
+impl<A> TxGraph<A> {
+    /// Iterates over the transactions with an input that fails verification.
+    ///
+    /// Every full transaction of the graph is checked, whether or not it is canonical or
+    /// confirmed. Only the inputs whose previous output is in the graph are verified.
+    ///
+    /// Refer to the [`tx_verify`] module for what is verified.
+    ///
+    /// [`tx_verify`]: crate::tx_verify
+    pub fn unverified_txs(&self) -> impl Iterator<Item = crate::UnverifiedTx> + '_ {
+        let verifier = crate::tx_verify::Verifier::new();
+        self.full_txs().filter_map(move |tx_node| {
+            let (input_index, reason) = verifier.verify(self, &tx_node.tx).err()?;
+            Some(crate::UnverifiedTx {
+                txid: tx_node.txid,
+                tx: tx_node.tx,
+                input_index,
+                reason,
+            })
+        })
+    }
+}
+
 impl<A: Clone + Ord> TxGraph<A> {
     /// Creates an iterator that filters and maps ancestor transactions.
     ///
