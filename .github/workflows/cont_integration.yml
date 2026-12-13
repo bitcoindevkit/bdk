@@ -98,6 +98,9 @@ jobs:
         run: cargo build --all-features
       - name: Test (all features)
         run: cargo test --all-features
+      # Doc tests need `miniscript`, so only the lib and integration tests are run.
+      - name: Test (no miniscript)
+        run: cargo test --no-default-features --features std --lib --tests
 
   build-bitcoind-rpc:
     needs: prepare

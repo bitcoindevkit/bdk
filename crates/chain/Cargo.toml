@@ -27,12 +27,15 @@ rusqlite = { version = "0.31.0", features = ["bundled"], optional = true }
 [dev-dependencies]
 rand = "0.8"
 proptest = "1.2.0"
-bdk_testenv = { path = "../testenv" } # `miniscript` is active by default
+# Default features are off so that tests can be built without `miniscript`. The `miniscript` feature
+# of this crate enables the one of `bdk_testenv`.
+bdk_testenv = { path = "../testenv", default-features = false, features = ["std", "download"] }
 criterion = { version = "0.7" }
 tempfile = "3"
 
 [features]
 default = ["std", "miniscript"]
+miniscript = ["dep:miniscript", "bdk_testenv/miniscript"]
 std = ["bitcoin/std", "miniscript?/std", "bdk_core/std"]
 serde = ["dep:serde", "bitcoin/serde", "miniscript?/serde", "bdk_core/serde"]
 hashbrown = ["bdk_core/hashbrown"]
