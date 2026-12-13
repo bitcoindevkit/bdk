@@ -4,7 +4,12 @@
 
 mod common;
 
-use bdk_chain::{UnverifiedReason, UnverifiedTx};
+use std::sync::Arc;
+
+use bdk_chain::{
+    tx_graph::{self, TxUpdate},
+    ConfirmationBlockTime, TxGraph, UnverifiedReason, UnverifiedTx,
+};
 use bitcoin::{
     hashes::{sha256, Hash},
     Amount, OutPoint, ScriptBuf, TapSighashType, Transaction, TxIn, TxOut, Txid, Witness,
@@ -397,4 +402,104 @@ fn replaced_witness_script_is_invalid() {
         unverified(&wallet),
         vec![(txid, 0, UnverifiedReason::Invalid)]
     );
+}
+
+/// A copy of `tx` with a witness that is smaller than a valid one, and invalid.
+fn with_garbage_witness(tx: &Transaction) -> Transaction {
+    let mut garbage = tx.clone();
+    for txin in &mut garbage.input {
+        txin.witness = Witness::from_slice(&[[0x00]]);
+    }
+    assert_eq!(garbage.compute_txid(), tx.compute_txid());
+    garbage
+}
+
+/// A txid doesn't commit to witnesses, so a chain source can return a transaction we know with
+/// another witness. An invalid witness must not replace a valid one, whichever comes first:
+/// the transaction would no longer verify.
+#[test]
+fn invalid_witness_does_not_replace_valid_witness() {
+    let mut wallet = TestWallet::new(&[&format!("wpkh({})", owner_key(0))]);
+    let outpoints = wallet.fund_keychains();
+    let tx = wallet.sign(wallet.payment(&outpoints, Amount::from_sat(90_000)));
+    let txid = tx.compute_txid();
+    let garbage = with_garbage_witness(&tx);
+
+    // Valid witness first.
+    {
+        let mut graph = wallet.graph.clone();
+        let _ = graph.insert_tx(tx.clone());
+        let changeset = graph.insert_tx(garbage.clone());
+        assert!(changeset.tx_graph.txs.is_empty());
+        assert_eq!(*graph.graph().get_tx(txid).unwrap(), tx);
+    }
+
+    // Invalid witness first.
+    {
+        let mut graph = wallet.graph.clone();
+        let _ = graph.insert_tx(garbage.clone());
+        assert_eq!(*graph.graph().get_tx(txid).unwrap(), garbage);
+        let changeset = graph.insert_tx(tx.clone());
+        assert_eq!(changeset.tx_graph.txs, [Arc::new(tx.clone())].into());
+        assert_eq!(*graph.graph().get_tx(txid).unwrap(), tx);
+    }
+}
+
+/// Telling which witness is valid needs the previous output. The result must not depend on the
+/// order in which the transactions of an update, or of a changeset, are applied.
+#[test]
+fn witness_merge_does_not_depend_on_order_within_batch() {
+    let mut wallet = TestWallet::new(&[&format!("wpkh({})", owner_key(0))]);
+    let outpoints = wallet.fund_keychains();
+    let funding_tx = wallet.graph.graph().get_tx(outpoints[0].txid).unwrap();
+    let tx = wallet.sign(wallet.payment(&outpoints, Amount::from_sat(90_000)));
+    let txid = tx.compute_txid();
+    let garbage = with_garbage_witness(&tx);
+
+    // The funding tx comes last: when the two copies are merged, its output is not known yet.
+    let mut update = TxUpdate::<ConfirmationBlockTime>::default();
+    update.txs = vec![
+        Arc::new(tx.clone()),
+        Arc::new(garbage.clone()),
+        funding_tx.clone(),
+    ];
+    let mut graph = TxGraph::default();
+    let changeset = graph.apply_update(update);
+    assert_eq!(*graph.get_tx(txid).unwrap(), tx);
+
+    // The changeset holds both copies. Restoring from it gives the same graph.
+    assert!(changeset.txs.len() >= 2);
+    let restored = TxGraph::from_changeset(changeset);
+    assert_eq!(*restored.get_tx(txid).unwrap(), tx);
+    assert_eq!(restored, graph);
+
+    // Whatever the order of the copies in the changeset.
+    for txs in [[&tx, &garbage], [&garbage, &tx]] {
+        let changeset = tx_graph::ChangeSet {
+            txs: txs
+                .into_iter()
+                .cloned()
+                .map(Arc::new)
+                .chain([funding_tx.clone()])
+                .collect(),
+            ..Default::default()
+        };
+        let restored = TxGraph::<ConfirmationBlockTime>::from_changeset(changeset);
+        assert_eq!(*restored.get_tx(txid).unwrap(), tx);
+    }
+}
+
+/// Without the previous output, witnesses can't be verified and the smaller one is kept.
+#[test]
+fn witness_merge_without_prevout_keeps_smaller_witness() {
+    let mut wallet = TestWallet::new(&[&format!("wpkh({})", owner_key(0))]);
+    let outpoints = wallet.fund_keychains();
+    let tx = wallet.sign(wallet.payment(&outpoints, Amount::from_sat(90_000)));
+    let txid = tx.compute_txid();
+    let garbage = with_garbage_witness(&tx);
+
+    let mut graph = TxGraph::<ConfirmationBlockTime>::default();
+    let _ = graph.insert_tx(tx);
+    let _ = graph.insert_tx(garbage.clone());
+    assert_eq!(*graph.get_tx(txid).unwrap(), garbage);
 }

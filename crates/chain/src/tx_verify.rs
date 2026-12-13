@@ -238,6 +238,29 @@ impl Verifier {
         Ok(())
     }
 
+    /// Whether input `vin` of `tx` is known to satisfy the script pubkey it spends.
+    ///
+    /// This is `false` if it can't be told: if a previous output needed to verify the input is not
+    /// in `graph`, or if the script pubkey is of a kind that is not verified.
+    pub fn is_input_satisfied<A>(&self, graph: &TxGraph<A>, tx: &Transaction, vin: usize) -> bool {
+        let Some(prevout) = graph.get_txout(tx.input[vin].previous_output) else {
+            return false;
+        };
+        let all_prevouts: Option<Vec<&TxOut>> = tx
+            .input
+            .iter()
+            .map(|txin| graph.get_txout(txin.previous_output))
+            .collect();
+        let sighash_prevouts = match &all_prevouts {
+            Some(all) => Prevouts::All(all),
+            None => Prevouts::One(vin, prevout),
+        };
+        matches!(
+            self.verify_input(tx, vin, prevout, &sighash_prevouts),
+            Ok(Verified::Satisfied(_))
+        )
+    }
+
     /// Verifies that input `vin` of `tx` satisfies the script pubkey of `prevout`.
     fn verify_input(
         &self,
