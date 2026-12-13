@@ -57,6 +57,12 @@
 //!   mempool. If this value is equal to or higher than the transaction's `last_seen` value, then it
 //!   will not be considered canonical.
 //!
+//! Unconfirmed transactions come from chain sources that are not trusted to only return valid
+//! ones. An unconfirmed transaction with an input that fails verification against the output it
+//! spends is not canonical. Only inputs whose previous output is in the graph can be verified, so
+//! chain sources should provide the previous outputs of unconfirmed transactions. Refer to the
+//! [`tx_verify`](crate::tx_verify) module for more.
+//!
 //! # Graph traversal
 //!
 //! You can use [`TxAncestors`]/[`TxDescendants`] to traverse ancestors and descendants of a given
@@ -499,7 +505,9 @@ impl<A> TxGraph<A> {
     /// Iterates over the transactions with an input that fails verification.
     ///
     /// Every full transaction of the graph is checked, whether or not it is canonical or
-    /// confirmed. Only the inputs whose previous output is in the graph are verified.
+    /// confirmed. Only the inputs whose previous output is in the graph are verified. To get the
+    /// transactions that are not canonical because they fail verification, use
+    /// [`Canonical::unverified_txs`](crate::Canonical::unverified_txs) instead.
     ///
     /// Refer to the [`tx_verify`] module for what is verified.
     ///

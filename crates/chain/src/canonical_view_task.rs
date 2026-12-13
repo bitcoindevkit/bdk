@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use bdk_core::{BlockId, ChainQuery, ChainRequest, ChainResponse};
 use bitcoin::{OutPoint, Transaction, Txid};
 
-use crate::{Anchor, CanonicalView, ChainPosition, TxGraph};
+use crate::{Anchor, CanonicalView, ChainPosition, TxGraph, UnverifiedTx};
 
 /// Represents the current stage of view task processing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,6 +45,9 @@ pub struct CanonicalViewTask<'g, A> {
     direct_anchors: HashMap<Txid, A>,
 
     current_stage: ViewStage,
+
+    /// Transactions excluded by the first phase because they failed verification.
+    pub(crate) unverified: Vec<UnverifiedTx>,
 }
 
 impl<'g, A: Anchor> CanonicalViewTask<'g, A> {
@@ -84,6 +87,7 @@ impl<'g, A: Anchor> CanonicalViewTask<'g, A> {
             unprocessed_anchor_checks,
             direct_anchors: HashMap::new(),
             current_stage: ViewStage::default(),
+            unverified: Vec::new(),
         }
     }
 }
@@ -218,6 +222,6 @@ impl<'g, A: Anchor> ChainQuery for CanonicalViewTask<'g, A> {
             }
         }
 
-        CanonicalView::new(self.tip, view_order, view_txs, self.spends)
+        CanonicalView::new(self.tip, view_order, view_txs, self.spends, self.unverified)
     }
 }

@@ -10,6 +10,11 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use miniscript::{Descriptor, DescriptorPublicKey};
 use std::sync::Arc;
 
+// Helpers to sign transactions, shared with the tests.
+#[path = "../tests/common/test_wallet.rs"]
+mod test_wallet;
+use test_wallet::{owner_key, owner_master, psbt_for, sign_psbt};
+
 type Keychain = ();
 type KeychainTxGraph = IndexedTxGraph<ConfirmationBlockTime, KeychainTxOutIndex<Keychain>>;
 
@@ -73,8 +78,16 @@ fn add_ancestor_tx(graph: &mut KeychainTxGraph, block_id: BlockId, locktime: u32
     OutPoint { txid, vout: 0 }
 }
 
+/// Signs the inputs of `tx` that spend outputs owned by the indexer of `graph`.
+///
+/// Unconfirmed transactions are only canonical if their inputs verify.
+fn sign(graph: &KeychainTxGraph, tx: Transaction) -> Transaction {
+    sign_psbt(psbt_for(graph, tx, &[]), &[owner_master()])
+}
+
 fn setup<F: Fn(&mut KeychainTxGraph, &LocalChain)>(f: F) -> (KeychainTxGraph, LocalChain) {
-    const DESC: &str = "tr([ab28dc00/86h/1h/0h]tpubDCdDtzAMZZrkwKBxwNcGCqe4FRydeD9rfMisoi7qLdraG79YohRfPW4YgdKQhpgASdvh612xXNY5xYzoqnyCgPbkpK4LSVcH5Xv4cK7johH/0/*)";
+    // The keys are derived from `owner_master` so that transactions can be signed.
+    let descriptor = format!("tr({})", owner_key(0));
     let cp = CheckPoint::from_blocks(
         [genesis_block_id(), tip_block_id()]
             .into_iter()
@@ -84,7 +97,8 @@ fn setup<F: Fn(&mut KeychainTxGraph, &LocalChain)>(f: F) -> (KeychainTxGraph, Lo
     let chain = LocalChain::from_tip(cp).unwrap();
 
     let (desc, _) =
-        <Descriptor<DescriptorPublicKey>>::parse_descriptor(&Secp256k1::new(), DESC).unwrap();
+        <Descriptor<DescriptorPublicKey>>::parse_descriptor(&Secp256k1::new(), &descriptor)
+            .unwrap();
     let mut index = KeychainTxOutIndex::new(10, true);
     index.insert_descriptor((), desc).unwrap();
     let mut tx_graph = KeychainTxGraph::new(index);
@@ -129,6 +143,7 @@ pub fn many_conflicting_unconfirmed(c: &mut Criterion) {
                 }],
                 ..new_tx(i)
             };
+            let tx = sign(tx_graph, tx);
             let mut update = TxUpdate::default();
             update.seen_ats = [(tx.compute_txid(), i as u64)].into();
             update.txs = vec![Arc::new(tx)];
@@ -164,6 +179,8 @@ pub fn many_chained_unconfirmed(c: &mut Criterion) {
                 }],
                 ..new_tx(i)
             };
+            // Only the first tx spends an owned output, the others spend `TxOut::NULL`.
+            let tx = sign(tx_graph, tx);
             let txid = tx.compute_txid();
             let mut update = TxUpdate::default();
             update.seen_ats = [(txid, i as u64)].into();
@@ -214,6 +231,7 @@ pub fn nested_conflicts(c: &mut Criterion) {
                         }],
                         ..new_tx(conflict_i as _)
                     };
+                    let tx = sign(tx_graph, tx);
                     let txid = tx.compute_txid();
                     prev_ops.push(OutPoint::new(txid, 0));
                     let _ = tx_graph.insert_seen_at(txid, last_seen as _);

@@ -6,9 +6,13 @@
 //! treated as canonical, replacing it (e.g. to bump its fee) would produce a *valid* transaction
 //! that pays the forger.
 //!
-//! This module verifies the inputs of transactions against the outputs they spend, so that such
-//! transactions can be told apart. [`TxGraph::unverified_txs`] lists the transactions of a graph
-//! that fail verification.
+//! To prevent this, the inputs of unconfirmed transactions are verified against the outputs they
+//! spend during canonicalization (see [`CanonicalTask`]). A transaction with an input that fails
+//! is not canonical, and is reported by [`Canonical::unverified_txs`]. Transactions anchored in
+//! the best chain are not verified: a block is trusted to only contain valid transactions.
+//!
+//! [`TxGraph::unverified_txs`] lists every transaction of a graph that fails verification,
+//! independently of canonicalization.
 //!
 //! # What is verified
 //!
@@ -52,6 +56,8 @@
 //!
 //! [`TxGraph`]: crate::TxGraph
 //! [`TxGraph::unverified_txs`]: crate::TxGraph::unverified_txs
+//! [`CanonicalTask`]: crate::CanonicalTask
+//! [`Canonical::unverified_txs`]: crate::Canonical::unverified_txs
 
 use crate::TxGraph;
 use alloc::sync::Arc;

@@ -1,6 +1,7 @@
 use crate::collections::{HashMap, HashSet, VecDeque};
 use crate::tx_graph::{TxAncestors, TxDescendants};
-use crate::{Anchor, CanonicalTxs, TxGraph};
+use crate::tx_verify::Verifier;
+use crate::{Anchor, CanonicalTxs, TxGraph, UnverifiedTx};
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
 use alloc::sync::Arc;
@@ -51,6 +52,19 @@ pub struct CanonicalParams {
 
 /// Determines which transactions are canonical without resolving chain positions.
 ///
+/// # Verification
+///
+/// Unconfirmed transactions come from chain sources that are not trusted to only return valid
+/// ones. A transaction that is not anchored in the best chain, and that has an input that fails
+/// [verification](crate::tx_verify), is not canonical, and neither are its descendants. Such
+/// transactions are reported by [`Canonical::unverified_txs`](crate::Canonical::unverified_txs).
+///
+/// Transactions anchored in the best chain (and their ancestors) are not verified: a block is
+/// trusted to only contain valid transactions. Neither are transactions that are
+/// [assumed canonical](CanonicalParams::assume_canonical).
+///
+/// # Phases
+///
 /// This task implements the first phase of canonicalization: it walks the transaction
 /// graph and determines which transactions are canonical (non-conflicting) and why
 /// (via [`CanonicalReason`](crate::CanonicalReason)). The output is a [`CanonicalTxs`] which can
@@ -73,6 +87,11 @@ pub struct CanonicalTask<'g, A> {
 
     // Track the current stage of processing
     current_stage: CanonicalStage,
+
+    // Verifies the inputs of transactions that are not anchored in the best chain.
+    verifier: Verifier,
+    // Transactions excluded because they failed verification.
+    unverified: Vec<UnverifiedTx>,
 }
 
 impl<'g, A: Anchor> ChainQuery for CanonicalTask<'g, A> {
@@ -217,7 +236,13 @@ impl<'g, A: Anchor> ChainQuery for CanonicalTask<'g, A> {
             }
         }
 
-        CanonicalTxs::new(self.chain_tip, view_order, view_txs, view_spends)
+        CanonicalTxs::new(
+            self.chain_tip,
+            view_order,
+            view_txs,
+            view_spends,
+            self.unverified,
+        )
     }
 }
 
@@ -256,6 +281,9 @@ impl<'g, A: Anchor> CanonicalTask<'g, A> {
 
             canonical_order: Vec::new(),
             current_stage: CanonicalStage::default(),
+
+            verifier: Verifier::new(),
+            unverified: Vec::new(),
         }
     }
 
@@ -270,6 +298,10 @@ impl<'g, A: Anchor> CanonicalTask<'g, A> {
         // We keep track of changes made so far so that we can undo it later in case we detect that
         // `tx` double spends itself.
         let mut detected_self_double_spend = false;
+        let mut unverified = Vec::<UnverifiedTx>::new();
+        // Transactions that are only canonical because of where they were observed are not
+        // trusted to be valid, so their inputs are verified.
+        let verify = matches!(reason, CanonicalReason::ObservedIn { .. });
         let mut undo_not_canonical = Vec::<Txid>::new();
         let mut staged_canonical = Vec::<(Txid, Arc<Transaction>, CanonicalReason<A>)>::new();
 
@@ -286,6 +318,23 @@ impl<'g, A: Anchor> CanonicalTask<'g, A> {
                     // This is an ancestor being marked transitively
                     reason.to_transitive(starting_txid)
                 };
+
+                if verify {
+                    if self.canonical.contains_key(&this_txid) {
+                        // Already visited tx before, exit early.
+                        return None;
+                    }
+                    if let Err((input_index, reason)) = self.verifier.verify(self.tx_graph, &tx) {
+                        // Keep walking the other ancestors: each one that fails is reported.
+                        unverified.push(UnverifiedTx {
+                            txid: this_txid,
+                            tx,
+                            input_index,
+                            reason,
+                        });
+                        return None;
+                    }
+                }
 
                 use crate::collections::hash_map::Entry;
                 let canonical_entry = match self.canonical.entry(this_txid) {
@@ -327,13 +376,24 @@ impl<'g, A: Anchor> CanonicalTask<'g, A> {
         )
         .run_until_finished();
 
-        if detected_self_double_spend {
+        if detected_self_double_spend || !unverified.is_empty() {
             // Undo changes
             for (txid, _, _) in staged_canonical {
                 self.canonical.remove(&txid);
             }
             for txid in undo_not_canonical {
                 self.not_canonical.remove(&txid);
+            }
+            for unverified in unverified {
+                // A tx that fails verification can't be canonical, and neither can its
+                // descendants.
+                TxDescendants::new_include_root(
+                    self.tx_graph,
+                    unverified.txid,
+                    |_: usize, txid: Txid| self.not_canonical.insert(txid).then_some(()),
+                )
+                .run_until_finished();
+                self.unverified.push(unverified);
             }
             return;
         }
