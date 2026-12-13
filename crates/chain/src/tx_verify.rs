@@ -45,6 +45,21 @@
 //! stricter than consensus in places where relay policy is (e.g. high-S signatures are rejected).
 //! A forger can't produce the signatures of the inputs we own though, which is what matters here.
 //!
+//! Whether a transaction is final is not checked either: its `nLockTime`, and the relative
+//! timelocks that BIP-68 gives to the `nSequence` of its inputs, are only checked for the inputs
+//! whose script requires a timelock. A transaction that is validly signed but can't be mined yet
+//! passes verification.
+//!
+//! # Floating outputs
+//!
+//! A previous output that is inserted on its own, rather than as part of its transaction (see
+//! [`TxGraph::insert_txout`]), is not committed to by a txid: the graph trusts whoever provided
+//! it. A chain source that provides a wrong previous output for an input we don't own can make a
+//! valid transaction fail verification, until it confirms. It can't make a forged transaction pass:
+//! the outputs we own come from full transactions, and their signatures still have to verify. This
+//! gives a chain source no more power than it already has, as it can also claim that the
+//! transaction left the mempool.
+//!
 //! Verification fails closed: an input that should be verifiable but can't be is treated like an
 //! invalid one. [`UnverifiedReason`] tells the cases apart.
 //!
@@ -60,6 +75,7 @@
 //!
 //! [`TxGraph`]: crate::TxGraph
 //! [`TxGraph::unverified_txs`]: crate::TxGraph::unverified_txs
+//! [`TxGraph::insert_txout`]: crate::TxGraph::insert_txout
 //! [`CanonicalTask`]: crate::CanonicalTask
 //! [`Canonical::unverified_txs`]: crate::Canonical::unverified_txs
 
@@ -283,6 +299,9 @@ impl Verifier {
             if !txin.script_sig.is_push_only() {
                 return Err(Invalid);
             }
+            // A redeem script pushed with a small number opcode (e.g. `OP_1` for the script
+            // `0x01`) is valid by consensus, but is reported as invalid here. This fails closed:
+            // such a script can only be a single byte, which is no script we would own.
             let redeem_script = match txin.script_sig.instructions().last() {
                 Some(Ok(Instruction::PushBytes(bytes))) => Script::from_bytes(bytes.as_bytes()),
                 _ => return Err(Invalid),
@@ -603,6 +622,9 @@ fn check_timelocks(
 
     if used.relative {
         // BIP-68 and BIP-112: `nSequence` is only a relative timelock from version 2.
+        //
+        // The version is compared as an unsigned integer on purpose, as Bitcoin Core does: a
+        // negative version is a large unsigned one, for which relative timelocks are enforced.
         if (tx.version.0 as u32) < 2 {
             return Err(UnverifiedReason::Invalid);
         }
