@@ -505,7 +505,8 @@ impl<A> TxGraph<A> {
     /// Iterates over the transactions with an input that fails verification.
     ///
     /// Every full transaction of the graph is checked, whether or not it is canonical or
-    /// confirmed. Only the inputs whose previous output is in the graph are verified. To get the
+    /// confirmed. Only the inputs whose previous output is in the graph are verified. Timelocks are
+    /// only checked against the fields of the transaction, not against the chain. To get the
     /// transactions that are not canonical because they fail verification, use
     /// [`Canonical::unverified_txs`](crate::Canonical::unverified_txs) instead.
     ///
@@ -515,7 +516,7 @@ impl<A> TxGraph<A> {
     pub fn unverified_txs(&self) -> impl Iterator<Item = crate::UnverifiedTx> + '_ {
         let verifier = crate::tx_verify::Verifier::new();
         self.full_txs().filter_map(move |tx_node| {
-            let (input_index, reason) = verifier.verify(self, &tx_node.tx).err()?;
+            let (input_index, reason) = verifier.verify(self, &tx_node.tx, None).err()?;
             Some(crate::UnverifiedTx {
                 txid: tx_node.txid,
                 tx: tx_node.tx,

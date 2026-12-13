@@ -1,6 +1,6 @@
 use crate::collections::{HashMap, HashSet, VecDeque};
 use crate::tx_graph::{TxAncestors, TxDescendants};
-use crate::tx_verify::Verifier;
+use crate::tx_verify::{ChainContext, ConfirmationHeight, Verifier};
 use crate::{Anchor, CanonicalTxs, TxGraph, UnverifiedTx};
 use alloc::boxed::Box;
 use alloc::collections::BTreeSet;
@@ -92,6 +92,8 @@ pub struct CanonicalTask<'g, A> {
     verifier: Verifier,
     // Transactions excluded because they failed verification.
     unverified: Vec<UnverifiedTx>,
+    // Heights of the anchors found to be in the best chain, used to check relative timelocks.
+    anchor_heights: HashMap<Txid, u32>,
 }
 
 impl<'g, A: Anchor> ChainQuery for CanonicalTask<'g, A> {
@@ -175,6 +177,8 @@ impl<'g, A: Anchor> ChainQuery for CanonicalTask<'g, A> {
                     match best_anchor {
                         Some(best_anchor) => {
                             // Transaction has a confirmed anchor
+                            self.anchor_heights
+                                .insert(txid, best_anchor.anchor_block().height);
                             if !self.is_canonicalized(txid) {
                                 self.mark_canonical(
                                     txid,
@@ -284,6 +288,7 @@ impl<'g, A: Anchor> CanonicalTask<'g, A> {
 
             verifier: Verifier::new(),
             unverified: Vec::new(),
+            anchor_heights: HashMap::new(),
         }
     }
 
@@ -324,7 +329,34 @@ impl<'g, A: Anchor> CanonicalTask<'g, A> {
                         // Already visited tx before, exit early.
                         return None;
                     }
-                    if let Err((input_index, reason)) = self.verifier.verify(self.tx_graph, &tx) {
+                    let chain = ChainContext {
+                        tip_height: self.chain_tip.height,
+                        confirmation_height: &|txid| {
+                            if let Some(&height) = self.anchor_heights.get(&txid) {
+                                return ConfirmationHeight::Exact(height);
+                            }
+                            match self.canonical.get(&txid) {
+                                // Anchored by a descendant, so confirmed no later than it.
+                                Some((_, CanonicalReason::Anchor { anchor, .. })) => {
+                                    ConfirmationHeight::UpperBound(anchor.anchor_block().height)
+                                }
+                                Some((_, CanonicalReason::Assumed { .. })) => {
+                                    ConfirmationHeight::Unknown
+                                }
+                                Some((_, CanonicalReason::ObservedIn { .. })) => {
+                                    ConfirmationHeight::Unconfirmed
+                                }
+                                // Anchored txs are all canonical by now: this one is unconfirmed.
+                                None if self.tx_graph.get_tx(txid).is_some() => {
+                                    ConfirmationHeight::Unconfirmed
+                                }
+                                None => ConfirmationHeight::Unknown,
+                            }
+                        },
+                    };
+                    if let Err((input_index, reason)) =
+                        self.verifier.verify(self.tx_graph, &tx, Some(&chain))
+                    {
                         // Keep walking the other ancestors: each one that fails is reported.
                         unverified.push(UnverifiedTx {
                             txid: this_txid,

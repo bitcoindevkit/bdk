@@ -27,7 +27,11 @@
 //!   the public key that the script pubkey commits to.
 //! * **Script spends** (P2SH, P2WSH, P2SH-P2WSH, P2TR script path and bare scripts): the script
 //!   revealed by the input must be the one that the script pubkey commits to. With the `miniscript`
-//!   feature, the script must also be satisfied by the input, see below.
+//!   feature, the script must also be satisfied by the input, see below. If the satisfaction relies
+//!   on a timelock, the timelock must also be met in the block following the chain tip: anyone who
+//!   can sign for a timelocked spending path (e.g. the holder of a recovery key) could otherwise
+//!   forge a spend before it is allowed. Time-based timelocks can't be checked, so such a spend is
+//!   only canonical once it confirms.
 //! * **Anything else** (e.g. unknown witness versions) is not verified.
 //!
 //! Taproot signatures commit to the previous outputs of *all* the inputs of the transaction,
@@ -67,7 +71,10 @@ use bitcoin::script::Instruction;
 use bitcoin::secp256k1::{Message, Secp256k1, VerifyOnly, XOnlyPublicKey};
 use bitcoin::sighash::{Annex, Prevouts, SighashCache, TaprootError};
 use bitcoin::taproot::{ControlBlock, LeafVersion};
-use bitcoin::{ecdsa, taproot, Amount, PublicKey, Script, ScriptBuf, Transaction, TxOut, Txid};
+use bitcoin::{
+    absolute, ecdsa, relative, taproot, Amount, PublicKey, Script, ScriptBuf, Sequence,
+    Transaction, TxOut, Txid,
+};
 use core::fmt;
 
 /// Why an input failed verification.
@@ -92,6 +99,15 @@ pub enum UnverifiedReason {
     /// expected when the chain source did not provide the previous outputs of a transaction. The
     /// transaction verifies once they are inserted into the graph.
     MissingPrevouts,
+    /// The input relies on a block-height timelock that is not met in the block following the
+    /// chain tip, so the transaction can't be in a mempool yet.
+    TimelockNotMet,
+    /// The input relies on a timelock that can't be checked: it is time-based, or the height at
+    /// which the output it spends was confirmed is not known precisely enough.
+    ///
+    /// Time-based timelocks are compared to the median time of past blocks, which is not
+    /// available. Such a spend is only canonical once it confirms.
+    TimelockUnverifiable,
     /// The input uses a feature that can't be evaluated (a taproot annex in a script path spend).
     Unsupported,
 }
@@ -106,6 +122,8 @@ impl fmt::Display for UnverifiedReason {
                     "previous outputs needed to verify a taproot spend are missing"
                 )
             }
+            Self::TimelockNotMet => write!(f, "the timelock is not met"),
+            Self::TimelockUnverifiable => write!(f, "the timelock can't be checked"),
             Self::Unsupported => write!(f, "the spend uses an unsupported feature"),
         }
     }
@@ -138,11 +156,32 @@ impl fmt::Display for UnverifiedTx {
     }
 }
 
-/// The outcome of verifying an input that did not fail.
+/// What is known about the height of the block that confirmed a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConfirmationHeight {
+    /// Confirmed at this height.
+    Exact(u32),
+    /// Confirmed at this height or lower.
+    UpperBound(u32),
+    /// Not confirmed.
+    Unconfirmed,
+    /// Nothing is known.
+    Unknown,
+}
+
+/// The chain state that timelocks are checked against.
+pub(crate) struct ChainContext<'a> {
+    /// Height of the chain tip.
+    pub tip_height: u32,
+    /// Returns what is known about the confirmation height of a transaction.
+    pub confirmation_height: &'a dyn Fn(Txid) -> ConfirmationHeight,
+}
+
+/// The outcome of verifying an input that did not fail.
+#[derive(Debug, Clone, Copy)]
 enum Verified {
-    /// The input satisfies the script pubkey it spends.
-    Satisfied,
+    /// The input satisfies the script pubkey it spends, relying on these timelocks.
+    Satisfied(UsedTimelocks),
     /// The script pubkey is of a kind that is not verified.
     Skipped,
 }
@@ -161,11 +200,15 @@ impl Verifier {
 
     /// Verifies the inputs of `tx` whose previous output is in `graph`.
     ///
+    /// Timelocks are checked against `chain`. Without it, they are only checked against the
+    /// fields of `tx`.
+    ///
     /// On failure, returns the index of the first input that failed and the reason.
     pub fn verify<A>(
         &self,
         graph: &TxGraph<A>,
         tx: &Transaction,
+        chain: Option<&ChainContext>,
     ) -> Result<(), (usize, UnverifiedReason)> {
         let prevouts: Vec<Option<&TxOut>> = tx
             .input
@@ -184,8 +227,12 @@ impl Verifier {
                 Some(all) => Prevouts::All(all),
                 None => Prevouts::One(vin, *prevout),
             };
-            self.verify_input(tx, vin, prevout, &sighash_prevouts)
+            let verified = self
+                .verify_input(tx, vin, prevout, &sighash_prevouts)
                 .map_err(|reason| (vin, reason))?;
+            if let (Verified::Satisfied(timelocks), Some(chain)) = (verified, chain) {
+                check_timelocks(tx, vin, timelocks, chain).map_err(|reason| (vin, reason))?;
+            }
         }
 
         Ok(())
@@ -329,7 +376,7 @@ impl Verifier {
                 &sig.signature,
                 &pubkey.inner,
             )
-            .map(|_| Verified::Satisfied)
+            .map(|_| Verified::Satisfied(UsedTimelocks::default()))
             .map_err(|_| UnverifiedReason::Invalid)
     }
 
@@ -381,7 +428,7 @@ impl Verifier {
                         &Message::from_digest(sighash.to_byte_array()),
                         &output_key,
                     )
-                    .map(|_| Verified::Satisfied)
+                    .map(|_| Verified::Satisfied(UsedTimelocks::default()))
                     .map_err(|_| Invalid)
             }
             // Script path spend: the last two elements are the script and the control block.
@@ -417,7 +464,7 @@ impl Verifier {
         prevout: &TxOut,
         prevouts: &Prevouts<&TxOut>,
     ) -> Result<Verified, UnverifiedReason> {
-        use miniscript::interpreter::{Error, Interpreter};
+        use miniscript::interpreter::{Error, Interpreter, SatisfiedConstraint};
         use UnverifiedReason::Invalid;
 
         let txin = &tx.input[vin];
@@ -444,10 +491,15 @@ impl Verifier {
         };
         // The interpreter yields an error if a signature is invalid or if the script ends up
         // dissatisfied, so the input is satisfied iff no item is an error.
+        let mut timelocks = UsedTimelocks::default();
         for constraint in interpreter.iter(&self.secp, tx, vin, prevouts) {
-            constraint.map_err(|_| failure)?;
+            match constraint.map_err(|_| failure)? {
+                SatisfiedConstraint::RelativeTimelock { .. } => timelocks.relative = true,
+                SatisfiedConstraint::AbsoluteTimelock { .. } => timelocks.absolute = true,
+                _ => {}
+            }
         }
-        Ok(Verified::Satisfied)
+        Ok(Verified::Satisfied(timelocks))
     }
 
     /// Scripts are not evaluated without the `miniscript` feature.
@@ -481,4 +533,254 @@ fn check_witness_script(
         return Err(UnverifiedReason::Invalid);
     }
     Ok(())
+}
+
+/// The kinds of timelock that the satisfaction of an input relies on.
+#[derive(Debug, Clone, Copy, Default)]
+struct UsedTimelocks {
+    /// `OP_CHECKSEQUENCEVERIFY`
+    relative: bool,
+    /// `OP_CHECKLOCKTIMEVERIFY`
+    absolute: bool,
+}
+
+/// Checks that the timelocks used by input `vin` of `tx` are met in the block following the
+/// chain tip.
+///
+/// The interpreter only compares the timelock of the script to the `nSequence` and `nLockTime`
+/// fields of the transaction, which anyone who can sign for a timelocked spending path can
+/// set. Here we check the rules that make those fields binding (BIP-65, BIP-68, BIP-112 and
+/// BIP-113).
+fn check_timelocks(
+    tx: &Transaction,
+    vin: usize,
+    used: UsedTimelocks,
+    chain: &ChainContext,
+) -> Result<(), UnverifiedReason> {
+    let txin = &tx.input[vin];
+    // A transaction can be included in the next block if its timelocks are met at this height.
+    let next_height = chain.tip_height.saturating_add(1);
+
+    if used.absolute {
+        // BIP-65: `nLockTime` is not enforced if the input is final.
+        if txin.sequence == Sequence::MAX {
+            return Err(UnverifiedReason::Invalid);
+        }
+        match tx.lock_time {
+            absolute::LockTime::Blocks(height) => {
+                if height.to_consensus_u32() >= next_height {
+                    return Err(UnverifiedReason::TimelockNotMet);
+                }
+            }
+            // BIP-113: compared to the median time of past blocks, which we don't have.
+            absolute::LockTime::Seconds(_) => return Err(UnverifiedReason::TimelockUnverifiable),
+        }
+    }
+
+    if used.relative {
+        // BIP-68 and BIP-112: `nSequence` is only a relative timelock from version 2.
+        if (tx.version.0 as u32) < 2 {
+            return Err(UnverifiedReason::Invalid);
+        }
+        match txin.sequence.to_relative_lock_time() {
+            Some(relative::LockTime::Blocks(blocks)) => {
+                let blocks = u32::from(blocks.value());
+                let is_met = |height: u32| height.saturating_add(blocks) <= next_height;
+                match (chain.confirmation_height)(txin.previous_output.txid) {
+                    ConfirmationHeight::Exact(height) if is_met(height) => {}
+                    ConfirmationHeight::UpperBound(height) if is_met(height) => {}
+                    ConfirmationHeight::Exact(_) | ConfirmationHeight::Unconfirmed => {
+                        return Err(UnverifiedReason::TimelockNotMet)
+                    }
+                    ConfirmationHeight::UpperBound(_) | ConfirmationHeight::Unknown => {
+                        return Err(UnverifiedReason::TimelockUnverifiable)
+                    }
+                }
+            }
+            // Compared to the median time of past blocks, which we don't have.
+            Some(relative::LockTime::Time(_)) => {
+                return Err(UnverifiedReason::TimelockUnverifiable)
+            }
+            // The interpreter fails `OP_CHECKSEQUENCEVERIFY` if `nSequence` disables it.
+            None => return Err(UnverifiedReason::Invalid),
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use bitcoin::{hashes::Hash, transaction::Version, OutPoint, TxIn};
+
+    const TIP_HEIGHT: u32 = 100;
+    const RELATIVE: UsedTimelocks = UsedTimelocks {
+        relative: true,
+        absolute: false,
+    };
+    const ABSOLUTE: UsedTimelocks = UsedTimelocks {
+        relative: false,
+        absolute: true,
+    };
+
+    /// Checks the timelocks of a transaction with one input, whose previous transaction has
+    /// the given confirmation height.
+    fn check(
+        used: UsedTimelocks,
+        version: Version,
+        lock_time: absolute::LockTime,
+        sequence: Sequence,
+        confirmation_height: ConfirmationHeight,
+    ) -> Result<(), UnverifiedReason> {
+        let tx = Transaction {
+            version,
+            lock_time,
+            input: alloc::vec![TxIn {
+                previous_output: OutPoint::new(Txid::all_zeros(), 0),
+                sequence,
+                ..Default::default()
+            }],
+            output: Vec::new(),
+        };
+        let chain = ChainContext {
+            tip_height: TIP_HEIGHT,
+            confirmation_height: &|_| confirmation_height,
+        };
+        check_timelocks(&tx, 0, used, &chain)
+    }
+
+    fn check_relative(
+        sequence: Sequence,
+        confirmation_height: ConfirmationHeight,
+    ) -> Result<(), UnverifiedReason> {
+        check(
+            RELATIVE,
+            Version::TWO,
+            absolute::LockTime::ZERO,
+            sequence,
+            confirmation_height,
+        )
+    }
+
+    fn check_absolute(lock_time: absolute::LockTime) -> Result<(), UnverifiedReason> {
+        check(
+            ABSOLUTE,
+            Version::TWO,
+            lock_time,
+            Sequence::ENABLE_LOCKTIME_NO_RBF,
+            ConfirmationHeight::Unknown,
+        )
+    }
+
+    #[test]
+    fn unused_timelocks_are_not_checked() {
+        // Not met, but the satisfaction doesn't rely on them.
+        assert_eq!(
+            check(
+                UsedTimelocks::default(),
+                Version::ONE,
+                absolute::LockTime::from_consensus(1_700_000_000),
+                Sequence::from_512_second_intervals(10),
+                ConfirmationHeight::Unconfirmed,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn relative_height_timelock() {
+        use ConfirmationHeight::*;
+        let sequence = Sequence::from_height(10);
+
+        // A coin confirmed at height 91 can be spent in block 101, the one following the tip.
+        assert_eq!(check_relative(sequence, Exact(91)), Ok(()));
+        assert_eq!(
+            check_relative(sequence, Exact(92)),
+            Err(UnverifiedReason::TimelockNotMet)
+        );
+        // An upper bound is enough if it meets the timelock, as the coin is at least that old.
+        assert_eq!(check_relative(sequence, UpperBound(91)), Ok(()));
+        assert_eq!(
+            check_relative(sequence, UpperBound(92)),
+            Err(UnverifiedReason::TimelockUnverifiable)
+        );
+        assert_eq!(
+            check_relative(sequence, Unconfirmed),
+            Err(UnverifiedReason::TimelockNotMet)
+        );
+        assert_eq!(
+            check_relative(sequence, Unknown),
+            Err(UnverifiedReason::TimelockUnverifiable)
+        );
+    }
+
+    #[test]
+    fn relative_time_timelock_is_unverifiable() {
+        assert_eq!(
+            check_relative(
+                Sequence::from_512_second_intervals(1),
+                ConfirmationHeight::Exact(1)
+            ),
+            Err(UnverifiedReason::TimelockUnverifiable)
+        );
+    }
+
+    #[test]
+    fn relative_timelock_needs_version_2() {
+        let check_version = |version| {
+            check(
+                RELATIVE,
+                version,
+                absolute::LockTime::ZERO,
+                Sequence::from_height(10),
+                ConfirmationHeight::Exact(1),
+            )
+        };
+        assert_eq!(check_version(Version::ONE), Err(UnverifiedReason::Invalid));
+        assert_eq!(check_version(Version::TWO), Ok(()));
+        assert_eq!(check_version(Version(3)), Ok(()));
+    }
+
+    #[test]
+    fn relative_timelock_must_be_enabled() {
+        assert_eq!(
+            check_relative(Sequence::MAX, ConfirmationHeight::Exact(1)),
+            Err(UnverifiedReason::Invalid)
+        );
+    }
+
+    #[test]
+    fn absolute_height_timelock() {
+        let height = |height| absolute::LockTime::from_height(height).unwrap();
+        // A tx with `nLockTime` 100 can be included in block 101, the one following the tip.
+        assert_eq!(check_absolute(height(TIP_HEIGHT)), Ok(()));
+        assert_eq!(
+            check_absolute(height(TIP_HEIGHT + 1)),
+            Err(UnverifiedReason::TimelockNotMet)
+        );
+    }
+
+    #[test]
+    fn absolute_time_timelock_is_unverifiable() {
+        assert_eq!(
+            check_absolute(absolute::LockTime::from_consensus(1_700_000_000)),
+            Err(UnverifiedReason::TimelockUnverifiable)
+        );
+    }
+
+    #[test]
+    fn absolute_timelock_needs_non_final_input() {
+        assert_eq!(
+            check(
+                ABSOLUTE,
+                Version::TWO,
+                absolute::LockTime::from_height(TIP_HEIGHT).unwrap(),
+                Sequence::MAX,
+                ConfirmationHeight::Unknown,
+            ),
+            Err(UnverifiedReason::Invalid)
+        );
+    }
 }
