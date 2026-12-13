@@ -468,6 +468,9 @@ fn test_list_owned_txouts() {
     };
 
     // tx3 spends tx2 and gives a change back in keychain_1. Confirmed at Block 2.
+    //
+    // It is signed: when the chain tip is below its anchor it is unconfirmed, and the inputs of
+    // unconfirmed transactions must verify for them to be canonical.
     let tx3 = Transaction {
         input: vec![TxIn {
             previous_output: OutPoint::new(tx2.compute_txid(), 0),
@@ -478,6 +481,16 @@ fn test_list_owned_txouts() {
             script_pubkey: keychain_1_spks[1].to_owned(),
         }],
         ..new_tx(3)
+    };
+    let tx3 = {
+        let psbt = common::psbt_for(
+            &graph,
+            tx3,
+            &[(OutPoint::new(tx2.compute_txid(), 0), tx2.output[0].clone())],
+        );
+        // The master key of `DESCRIPTORS[3]`.
+        let master = DESCRIPTORS[3]["tr(".len()..].split('/').next().unwrap();
+        common::sign_psbt(psbt, &[master.parse().unwrap()])
     };
 
     // tx4 is unconfirmed and pays one of our addresses, but it spends a third-party
