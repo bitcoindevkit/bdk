@@ -47,6 +47,9 @@ pub struct CanonicalViewTask<'g, A> {
     current_stage: ViewStage,
 
     /// Transactions excluded by the first phase because they failed verification.
+    ///
+    /// This is `pub(crate)` so that it can be set after construction where the signature of
+    /// [`CanonicalViewTask::new`] can't change, i.e. when backporting to a release branch.
     pub(crate) unverified: Vec<UnverifiedTx>,
 }
 
@@ -55,12 +58,17 @@ impl<'g, A: Anchor> CanonicalViewTask<'g, A> {
     ///
     /// Accepts canonical transaction data and a reference to the [`TxGraph`].
     /// Scans transactions to find those needing anchor verification.
+    ///
+    /// `unverified` are the transactions that the first phase excluded because they failed
+    /// [verification](crate::tx_verify). They are carried over to
+    /// [`CanonicalView::unverified_txs`].
     pub fn new(
         tx_graph: &'g TxGraph<A>,
         tip: BlockId,
         order: Vec<Txid>,
         txs: HashMap<Txid, (Arc<Transaction>, CanonicalReason<A>)>,
         spends: HashMap<OutPoint, Txid>,
+        unverified: Vec<UnverifiedTx>,
     ) -> Self {
         let all_anchors = tx_graph.all_anchors();
 
@@ -87,7 +95,7 @@ impl<'g, A: Anchor> CanonicalViewTask<'g, A> {
             unprocessed_anchor_checks,
             direct_anchors: HashMap::new(),
             current_stage: ViewStage::default(),
-            unverified: Vec::new(),
+            unverified,
         }
     }
 }

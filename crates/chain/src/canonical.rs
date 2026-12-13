@@ -673,9 +673,13 @@ impl<A: Anchor> CanonicalTxs<A> {
     /// queries the chain to verify anchors for transitively anchored transactions and
     /// produces a [`CanonicalView`] with resolved chain positions.
     pub fn view_task<'g>(self, tx_graph: &'g TxGraph<A>) -> CanonicalViewTask<'g, A> {
-        let mut task =
-            CanonicalViewTask::new(tx_graph, self.tip, self.order, self.txs, self.spends);
-        task.unverified = self.unverified;
-        task
+        CanonicalViewTask::new(
+            tx_graph,
+            self.tip,
+            self.order,
+            self.txs,
+            self.spends,
+            self.unverified,
+        )
     }
 }
