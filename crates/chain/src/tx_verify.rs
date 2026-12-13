@@ -135,6 +135,7 @@ impl fmt::Display for UnverifiedReason {
 ///
 /// [module-level documentation]: crate::tx_verify
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct UnverifiedTx {
     /// Txid of the transaction.
     pub txid: Txid,
