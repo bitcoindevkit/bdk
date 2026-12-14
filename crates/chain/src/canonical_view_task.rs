@@ -47,10 +47,7 @@ pub struct CanonicalViewTask<'g, A> {
     current_stage: ViewStage,
 
     /// Transactions excluded by the first phase because they failed verification.
-    ///
-    /// This is `pub(crate)` so that it can be set after construction where the signature of
-    /// [`CanonicalViewTask::new`] can't change, i.e. when backporting to a release branch.
-    pub(crate) unverified: Vec<UnverifiedTx>,
+    unverified: Vec<UnverifiedTx>,
 }
 
 impl<'g, A: Anchor> CanonicalViewTask<'g, A> {
