@@ -713,7 +713,8 @@ impl<A: Anchor> TxGraph<A> {
         fn _merge_tx_witnesses(
             original_tx: &Arc<Transaction>,
             other_tx: &Arc<Transaction>,
-            is_input_satisfied: impl Fn(&Transaction, usize) -> bool,
+            original_satisfied: &[bool],
+            other_satisfied: &[bool],
         ) -> Option<Arc<Transaction>> {
             debug_assert_eq!(
                 original_tx.input.len(),
@@ -727,10 +728,7 @@ impl<A: Anchor> TxGraph<A> {
                         return original_txin.clone();
                     }
                     // A witness that verifies has precedence over one that doesn't.
-                    match (
-                        is_input_satisfied(original_tx, vin),
-                        is_input_satisfied(other_tx, vin),
-                    ) {
+                    match (original_satisfied[vin], other_satisfied[vin]) {
                         (true, false) => return original_txin.clone(),
                         (false, true) => return other_txin.clone(),
                         _ => {}
@@ -770,9 +768,12 @@ impl<A: Anchor> TxGraph<A> {
         let merged_tx = match self.txs.get(&txid) {
             Some(TxNodeInternal::Whole(existing_tx)) if existing_tx.as_ref() != tx.as_ref() => {
                 let verifier = crate::tx_verify::Verifier::new();
-                _merge_tx_witnesses(existing_tx, &tx, |tx, vin| {
-                    verifier.is_input_satisfied(self, tx, vin)
-                })
+                _merge_tx_witnesses(
+                    existing_tx,
+                    &tx,
+                    &verifier.satisfied_inputs(self, existing_tx),
+                    &verifier.satisfied_inputs(self, &tx),
+                )
             }
             _ => None,
         };

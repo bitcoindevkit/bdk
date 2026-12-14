@@ -227,25 +227,19 @@ impl Verifier {
         tx: &Transaction,
         chain: Option<&ChainContext>,
     ) -> Result<(), (usize, UnverifiedReason)> {
-        let prevouts: Vec<Option<&TxOut>> = tx
-            .input
-            .iter()
-            .map(|txin| graph.get_txout(txin.previous_output))
-            .collect();
-        let all_prevouts: Option<Vec<&TxOut>> = prevouts.iter().copied().collect();
+        let prevouts = TxPrevouts::new(graph, tx);
+        let mut cache = SighashCache::new(tx);
 
-        for (vin, prevout) in prevouts.iter().enumerate() {
-            let Some(prevout) = prevout else { continue };
-            // Taproot signatures commit to all the prevouts, except `SIGHASH_ANYONECANPAY` ones
-            // which only commit to the input's own. Legacy and segwit v0 signatures never commit
-            // to the `TxOut`s of other inputs. So we pass all the prevouts if we know them, and
-            // otherwise let taproot signatures that need them fail.
-            let sighash_prevouts = match &all_prevouts {
-                Some(all) => Prevouts::All(all),
-                None => Prevouts::One(vin, *prevout),
-            };
+        for (vin, prevout) in prevouts.each.iter().enumerate() {
+            let Some(prevout) = *prevout else { continue };
             let verified = self
-                .verify_input(tx, vin, prevout, &sighash_prevouts)
+                .verify_input(
+                    tx,
+                    &mut cache,
+                    vin,
+                    prevout,
+                    &prevouts.for_sighash(vin, prevout),
+                )
                 .map_err(|reason| (vin, reason))?;
             if let (Verified::Satisfied(timelocks), Some(chain)) = (verified, chain) {
                 check_timelocks(tx, vin, timelocks, chain).map_err(|reason| (vin, reason))?;
@@ -255,33 +249,43 @@ impl Verifier {
         Ok(())
     }
 
-    /// Whether input `vin` of `tx` is known to satisfy the script pubkey it spends.
+    /// Which inputs of `tx` are known to satisfy the script pubkey they spend, by input index.
     ///
-    /// This is `false` if it can't be told: if a previous output needed to verify the input is not
-    /// in `graph`, or if the script pubkey is of a kind that is not verified.
-    pub fn is_input_satisfied<A>(&self, graph: &TxGraph<A>, tx: &Transaction, vin: usize) -> bool {
-        let Some(prevout) = graph.get_txout(tx.input[vin].previous_output) else {
-            return false;
-        };
-        let all_prevouts: Option<Vec<&TxOut>> = tx
-            .input
+    /// An input is `false` if it can't be told: if a previous output needed to verify it is not in
+    /// `graph`, or if the script pubkey is of a kind that is not verified.
+    pub fn satisfied_inputs<A>(&self, graph: &TxGraph<A>, tx: &Transaction) -> Vec<bool> {
+        let prevouts = TxPrevouts::new(graph, tx);
+        let mut cache = SighashCache::new(tx);
+        prevouts
+            .each
             .iter()
-            .map(|txin| graph.get_txout(txin.previous_output))
-            .collect();
-        let sighash_prevouts = match &all_prevouts {
-            Some(all) => Prevouts::All(all),
-            None => Prevouts::One(vin, prevout),
-        };
-        matches!(
-            self.verify_input(tx, vin, prevout, &sighash_prevouts),
-            Ok(Verified::Satisfied(_))
-        )
+            .enumerate()
+            .map(|(vin, prevout)| {
+                prevout.is_some_and(|prevout| {
+                    matches!(
+                        self.verify_input(
+                            tx,
+                            &mut cache,
+                            vin,
+                            prevout,
+                            &prevouts.for_sighash(vin, prevout)
+                        ),
+                        Ok(Verified::Satisfied(_))
+                    )
+                })
+            })
+            .collect()
     }
 
     /// Verifies that input `vin` of `tx` satisfies the script pubkey of `prevout`.
+    ///
+    /// `cache` must be the sighash cache of `tx`. It is shared by the inputs of `tx`, so that the
+    /// parts of the sighash that are common to all of them are only computed once. Otherwise
+    /// verifying a transaction would take time quadratic in its number of inputs.
     fn verify_input(
         &self,
         tx: &Transaction,
+        cache: &mut SighashCache<&Transaction>,
         vin: usize,
         prevout: &TxOut,
         prevouts: &Prevouts<&TxOut>,
@@ -291,7 +295,7 @@ impl Verifier {
         let spk = prevout.script_pubkey.as_script();
 
         if spk.is_p2pkh() {
-            return self.verify_p2pkh(tx, vin, spk);
+            return self.verify_p2pkh(tx, cache, vin, spk);
         }
 
         if spk.is_p2sh() {
@@ -315,7 +319,7 @@ impl Verifier {
                     return Err(Invalid);
                 }
                 if redeem_script.is_p2wpkh() {
-                    return self.verify_p2wpkh(tx, vin, redeem_script, prevout.value);
+                    return self.verify_p2wpkh(tx, cache, vin, redeem_script, prevout.value);
                 }
                 check_witness_script(redeem_script, tx, vin)?;
             }
@@ -329,14 +333,14 @@ impl Verifier {
                 return Err(Invalid);
             }
             if spk.is_p2wpkh() {
-                return self.verify_p2wpkh(tx, vin, spk, prevout.value);
+                return self.verify_p2wpkh(tx, cache, vin, spk, prevout.value);
             }
             if spk.is_p2wsh() {
                 check_witness_script(spk, tx, vin)?;
                 return self.eval_script(tx, vin, prevout, prevouts);
             }
             if spk.is_p2tr() {
-                return self.verify_p2tr(tx, vin, prevout, prevouts);
+                return self.verify_p2tr(tx, cache, vin, prevout, prevouts);
             }
             // Other witness programs have no rules we can check (e.g. pay-to-anchor).
             return Ok(Verified::Skipped);
@@ -350,6 +354,7 @@ impl Verifier {
     fn verify_p2pkh(
         &self,
         tx: &Transaction,
+        cache: &SighashCache<&Transaction>,
         vin: usize,
         spk: &Script,
     ) -> Result<Verified, UnverifiedReason> {
@@ -372,7 +377,7 @@ impl Verifier {
         if *spk != ScriptBuf::new_p2pkh(&pubkey.pubkey_hash()) {
             return Err(Invalid);
         }
-        let sighash = SighashCache::new(tx)
+        let sighash = cache
             .legacy_signature_hash(vin, spk, sig.sighash_type.to_u32())
             .map_err(|_| Invalid)?;
         self.verify_ecdsa(sighash.to_byte_array(), &sig, &pubkey)
@@ -385,6 +390,7 @@ impl Verifier {
     fn verify_p2wpkh(
         &self,
         tx: &Transaction,
+        cache: &mut SighashCache<&Transaction>,
         vin: usize,
         program: &Script,
         value: Amount,
@@ -401,7 +407,7 @@ impl Verifier {
         if program.as_bytes()[2..] != hash160::Hash::hash(pubkey_bytes).to_byte_array() {
             return Err(Invalid);
         }
-        let sighash = SighashCache::new(tx)
+        let sighash = cache
             .p2wpkh_signature_hash(vin, program, value, sig.sighash_type)
             .map_err(|_| Invalid)?;
         self.verify_ecdsa(sighash.to_byte_array(), &sig, &pubkey)
@@ -430,6 +436,7 @@ impl Verifier {
     fn verify_p2tr(
         &self,
         tx: &Transaction,
+        cache: &mut SighashCache<&Transaction>,
         vin: usize,
         prevout: &TxOut,
         prevouts: &Prevouts<&TxOut>,
@@ -458,7 +465,9 @@ impl Verifier {
                     return Err(Invalid);
                 }
                 let sig = taproot::Signature::from_slice(sig).map_err(|_| Invalid)?;
-                let sighash = SighashCache::new(tx)
+                // The taproot part of `cache` is only filled from `Prevouts::All`, which is the
+                // same for every input of `tx`, so it is never computed from the wrong prevouts.
+                let sighash = cache
                     .taproot_signature_hash(vin, prevouts, annex, None, sig.sighash_type)
                     .map_err(|err| match err {
                         // The signature commits to prevouts that we don't know.
@@ -555,6 +564,39 @@ impl Verifier {
         _prevouts: &Prevouts<&TxOut>,
     ) -> Result<Verified, UnverifiedReason> {
         Ok(Verified::Skipped)
+    }
+}
+
+/// The previous outputs of the inputs of a transaction that are in a [`TxGraph`].
+struct TxPrevouts<'g> {
+    /// The previous output of each input, if it is in the graph.
+    each: Vec<Option<&'g TxOut>>,
+    /// The previous outputs of all the inputs, if they are all in the graph.
+    all: Option<Vec<&'g TxOut>>,
+}
+
+impl<'g> TxPrevouts<'g> {
+    fn new<A>(graph: &'g TxGraph<A>, tx: &Transaction) -> Self {
+        let each: Vec<Option<&TxOut>> = tx
+            .input
+            .iter()
+            .map(|txin| graph.get_txout(txin.previous_output))
+            .collect();
+        let all = each.iter().copied().collect();
+        Self { each, all }
+    }
+
+    /// The previous outputs to compute the sighash of input `vin`, which spends `prevout`.
+    ///
+    /// Taproot signatures commit to all the prevouts, except `SIGHASH_ANYONECANPAY` ones which
+    /// only commit to the input's own. Legacy and segwit v0 signatures never commit to the `TxOut`s
+    /// of other inputs. So all the prevouts are used if they are known, and otherwise taproot
+    /// signatures that need them fail.
+    fn for_sighash<'p>(&'p self, vin: usize, prevout: &'g TxOut) -> Prevouts<'p, &'g TxOut> {
+        match &self.all {
+            Some(all) => Prevouts::All(all),
+            None => Prevouts::One(vin, prevout),
+        }
     }
 }
 
