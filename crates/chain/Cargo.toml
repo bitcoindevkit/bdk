@@ -44,10 +44,12 @@ rusqlite = ["std", "dep:rusqlite", "serde"]
 [[bench]]
 name = "canonicalization"
 harness = false
+required-features = ["miniscript"]
 
 [[bench]]
 name = "indexer"
 harness = false
+required-features = ["miniscript"]
 
 [[bench]]
 name = "trust_classification"
