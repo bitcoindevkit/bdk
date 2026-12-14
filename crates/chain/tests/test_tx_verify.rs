@@ -467,8 +467,12 @@ fn witness_merge_does_not_depend_on_order_within_batch() {
     let changeset = graph.apply_update(update);
     assert_eq!(*graph.get_tx(txid).unwrap(), tx);
 
-    // The changeset holds both copies. Restoring from it gives the same graph.
-    assert!(changeset.txs.len() >= 2);
+    // The changeset only holds the copy that the graph ended up with, not the one that was
+    // merged first: persistence stores one copy per txid. Restoring from it gives the same graph.
+    assert_eq!(
+        changeset.txs,
+        [Arc::new(tx.clone()), funding_tx.clone()].into()
+    );
     let restored = TxGraph::from_changeset(changeset);
     assert_eq!(*restored.get_tx(txid).unwrap(), tx);
     assert_eq!(restored, graph);

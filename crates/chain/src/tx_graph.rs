@@ -1010,6 +1010,13 @@ impl<A: Anchor> TxGraph<A> {
             changeset.merge(self.insert_txout(outpoint, txout));
         }
         changeset.merge(self.reinsert_unmerged_txs(txs));
+        // A tx whose witnesses were merged again by `reinsert_unmerged_txs` was also recorded with
+        // the witnesses of its first insertion. Only keep the copy that the graph ended up with:
+        // persistence stores one copy per txid, so the superseded one could be the one stored.
+        changeset.txs.retain(|tx| {
+            self.get_tx(tx.compute_txid())
+                .is_some_and(|graph_tx| graph_tx == *tx)
+        });
         for (anchor, txid) in update.anchors {
             changeset.merge(self.insert_anchor(txid, anchor));
         }
