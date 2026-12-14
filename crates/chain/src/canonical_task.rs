@@ -326,7 +326,9 @@ impl<'g, A: Anchor> CanonicalTask<'g, A> {
 
                 if verify {
                     if self.canonical.contains_key(&this_txid) {
-                        // Already visited tx before, exit early.
+                        // Already visited tx before, exit early. This duplicates the check on
+                        // `self.canonical` below so that a canonical ancestor, which has been
+                        // verified already or doesn't need to be, isn't verified again.
                         return None;
                     }
                     let chain = ChainContext {
