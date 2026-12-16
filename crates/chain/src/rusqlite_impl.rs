@@ -388,7 +388,7 @@ impl tx_graph::ChangeSet<ConfirmationBlockTime> {
         }
 
         let mut statement = db_tx.prepare_cached(&format!(
-            "INSERT INTO {}(txid, first_seen) VALUES(:txid, :first_seen) ON CONFLICT(txid) DO UPDATE SET first_seen=:first_seen",
+            "INSERT INTO {}(txid, first_seen) VALUES(:txid, :first_seen) ON CONFLICT(txid) DO UPDATE SET first_seen=MIN(COALESCE(first_seen, :first_seen), :first_seen)",
             Self::TXS_TABLE_NAME,
         ))?;
         for (&txid, &first_seen) in &self.first_seen {
@@ -401,7 +401,7 @@ impl tx_graph::ChangeSet<ConfirmationBlockTime> {
 
         let mut statement = db_tx
             .prepare_cached(&format!(
-                "INSERT INTO {}(txid, last_seen) VALUES(:txid, :last_seen) ON CONFLICT(txid) DO UPDATE SET last_seen=:last_seen",
+                "INSERT INTO {}(txid, last_seen) VALUES(:txid, :last_seen) ON CONFLICT(txid) DO UPDATE SET last_seen=MAX(COALESCE(last_seen, :last_seen), :last_seen)",
                 Self::TXS_TABLE_NAME,
             ))?;
         for (&txid, &last_seen) in &self.last_seen {
@@ -414,7 +414,7 @@ impl tx_graph::ChangeSet<ConfirmationBlockTime> {
 
         let mut statement = db_tx
             .prepare_cached(&format!(
-                "INSERT INTO {}(txid, last_evicted) VALUES(:txid, :last_evicted) ON CONFLICT(txid) DO UPDATE SET last_evicted=:last_evicted",
+                "INSERT INTO {}(txid, last_evicted) VALUES(:txid, :last_evicted) ON CONFLICT(txid) DO UPDATE SET last_evicted=MAX(COALESCE(last_evicted, :last_evicted), :last_evicted)",
                 Self::TXS_TABLE_NAME,
             ))?;
         for (&txid, &last_evicted) in &self.last_evicted {
@@ -631,7 +631,7 @@ impl keychain_txout::ChangeSet {
     /// Remember to call [`Self::init_sqlite_tables`] beforehand.
     pub fn persist_to_sqlite(&self, db_tx: &rusqlite::Transaction) -> rusqlite::Result<()> {
         let mut statement = db_tx.prepare_cached(&format!(
-            "REPLACE INTO {}(descriptor_id, last_revealed) VALUES(:descriptor_id, :last_revealed)",
+            "INSERT INTO {}(descriptor_id, last_revealed) VALUES(:descriptor_id, :last_revealed) ON CONFLICT(descriptor_id) DO UPDATE SET last_revealed=MAX(last_revealed, :last_revealed)",
             Self::LAST_REVEALED_TABLE_NAME,
         ))?;
         for (&descriptor_id, &last_revealed) in &self.last_revealed {
@@ -899,6 +899,163 @@ mod test {
             let changeset = ChangeSet::from_sqlite(&db_tx)?;
             db_tx.commit()?;
             assert_eq!(changeset.last_evicted.get(&txid), Some(&last_evicted));
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn tx_graph_timestamps_are_monotonic_and_handle_null() -> anyhow::Result<()> {
+        type ChangeSet = tx_graph::ChangeSet<ConfirmationBlockTime>;
+        let mut conn = rusqlite::Connection::open_in_memory()?;
+
+        {
+            let db_tx = conn.transaction()?;
+            ChangeSet::init_sqlite_tables(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        let tx = bitcoin::Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut::NULL],
+        };
+        let tx = Arc::new(tx);
+        let txid = tx.compute_txid();
+
+        // Insert raw tx first so timestamp columns start as NULL.
+        {
+            let changeset = ChangeSet {
+                txs: [tx].into(),
+                ..Default::default()
+            };
+            let db_tx = conn.transaction()?;
+            changeset.persist_to_sqlite(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        // Persist initial timestamps (NULL -> Some).
+        {
+            let changeset = ChangeSet {
+                first_seen: [(txid, 100)].into(),
+                last_seen: [(txid, 200)].into(),
+                last_evicted: [(txid, 300)].into(),
+                ..Default::default()
+            };
+            let db_tx = conn.transaction()?;
+            changeset.persist_to_sqlite(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        // Attempt regressive updates: larger first_seen, smaller last_seen/last_evicted.
+        {
+            let changeset = ChangeSet {
+                first_seen: [(txid, 150)].into(),
+                last_seen: [(txid, 150)].into(),
+                last_evicted: [(txid, 250)].into(),
+                ..Default::default()
+            };
+            let db_tx = conn.transaction()?;
+            changeset.persist_to_sqlite(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        {
+            let db_tx = conn.transaction()?;
+            let loaded = ChangeSet::from_sqlite(&db_tx)?;
+            db_tx.commit()?;
+            assert_eq!(loaded.first_seen.get(&txid), Some(&100));
+            assert_eq!(loaded.last_seen.get(&txid), Some(&200));
+            assert_eq!(loaded.last_evicted.get(&txid), Some(&300));
+        }
+
+        // Valid monotonic updates: smaller first_seen, larger last_seen/last_evicted.
+        {
+            let changeset = ChangeSet {
+                first_seen: [(txid, 50)].into(),
+                last_seen: [(txid, 250)].into(),
+                last_evicted: [(txid, 350)].into(),
+                ..Default::default()
+            };
+            let db_tx = conn.transaction()?;
+            changeset.persist_to_sqlite(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        {
+            let db_tx = conn.transaction()?;
+            let loaded = ChangeSet::from_sqlite(&db_tx)?;
+            db_tx.commit()?;
+            assert_eq!(loaded.first_seen.get(&txid), Some(&50));
+            assert_eq!(loaded.last_seen.get(&txid), Some(&250));
+            assert_eq!(loaded.last_evicted.get(&txid), Some(&350));
+        }
+
+        Ok(())
+    }
+
+    #[cfg(feature = "miniscript")]
+    #[test]
+    fn keychain_last_revealed_is_monotonic() -> anyhow::Result<()> {
+        use bitcoin::hashes::Hash;
+
+        type ChangeSet = keychain_txout::ChangeSet;
+        let mut conn = rusqlite::Connection::open_in_memory()?;
+
+        {
+            let db_tx = conn.transaction()?;
+            ChangeSet::init_sqlite_tables(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        let did = DescriptorId(bitcoin::hashes::sha256::Hash::all_zeros());
+
+        // Persist initial index 10.
+        {
+            let changeset = ChangeSet {
+                last_revealed: [(did, 10)].into(),
+                ..Default::default()
+            };
+            let db_tx = conn.transaction()?;
+            changeset.persist_to_sqlite(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        // Attempt regressive update with index 5.
+        {
+            let changeset = ChangeSet {
+                last_revealed: [(did, 5)].into(),
+                ..Default::default()
+            };
+            let db_tx = conn.transaction()?;
+            changeset.persist_to_sqlite(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        {
+            let db_tx = conn.transaction()?;
+            let loaded = ChangeSet::from_sqlite(&db_tx)?;
+            db_tx.commit()?;
+            assert_eq!(loaded.last_revealed.get(&did), Some(&10));
+        }
+
+        // Valid monotonic update with index 15.
+        {
+            let changeset = ChangeSet {
+                last_revealed: [(did, 15)].into(),
+                ..Default::default()
+            };
+            let db_tx = conn.transaction()?;
+            changeset.persist_to_sqlite(&db_tx)?;
+            db_tx.commit()?;
+        }
+
+        {
+            let db_tx = conn.transaction()?;
+            let loaded = ChangeSet::from_sqlite(&db_tx)?;
+            db_tx.commit()?;
+            assert_eq!(loaded.last_revealed.get(&did), Some(&15));
         }
 
         Ok(())
