@@ -7,6 +7,17 @@ This file is updated automatically by [release-plz](https://release-plz.dev) fro
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Bump `electrsd` to v0.43.2, removing the `zip` dependency. Automatic downloads now require `unzip` and `tar` on `PATH`.
+
+### Breaking 
+
+- Replace the `corepc_client` re-export with `corepc_regtest_client`.
+- `electrsd` is now optional. `TestEnv`, `Config`, `MineParams` and the `electrsd`, `bitcoind`, `anyhow`, `corepc_regtest_client` and `electrum_client` re-exports now require the `download` feature.
+
 ## [testenv-0.13.1]
 
 ### Changed
