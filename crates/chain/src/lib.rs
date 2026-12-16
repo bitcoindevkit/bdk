@@ -64,6 +64,10 @@ mod spk_iter;
 pub use indexer::keychain_txout;
 #[cfg(feature = "miniscript")]
 pub use spk_iter::*;
+#[cfg(feature = "miniscript")]
+mod verify;
+#[cfg(feature = "miniscript")]
+pub use verify::{RejectedTx, TxRejectedReason};
 #[cfg(feature = "rusqlite")]
 pub mod rusqlite_impl;
 

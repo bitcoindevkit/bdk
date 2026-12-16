@@ -171,7 +171,7 @@ where
         changeset
     }
 
-    /// Apply an `update` directly.
+    /// Apply an `update` from a trusted source, without verifying signatures.
     ///
     /// `update` is a [`tx_graph::TxUpdate<A>`] and the resultant changes is returned as
     /// [`ChangeSet`].
@@ -179,7 +179,14 @@ where
     /// **Note**: Transactions in the `update` without temporal context (anchors or seen_ats)
     /// will be stored but will not be considered canonical. See [`tx_graph::TxUpdate`] for
     /// more details.
-    pub fn apply_update(&mut self, update: tx_graph::TxUpdate<A>) -> ChangeSet<A, I::ChangeSet> {
+    ///
+    /// **Warning**: A malicious chain source can use this to insert forged transactions spending
+    /// our own outputs, and trick the user into replacing them with valid ones. Use `apply_update`
+    /// (requires the `miniscript` feature) unless the source of `update` is trusted.
+    pub fn apply_update_unverified(
+        &mut self,
+        update: tx_graph::TxUpdate<A>,
+    ) -> ChangeSet<A, I::ChangeSet> {
         let tx_graph = self.graph.apply_update(update);
         let indexer = self.index_tx_graph_changeset(&tx_graph);
         ChangeSet { tx_graph, indexer }
@@ -196,6 +203,8 @@ where
     }
 
     /// Insert and index a transaction into the graph.
+    ///
+    /// Signatures are not verified, so `tx` must come from a trusted source.
     pub fn insert_tx<T: Into<Arc<Transaction>>>(&mut self, tx: T) -> ChangeSet<A, I::ChangeSet> {
         let tx_graph = self.graph.insert_tx(tx);
         let indexer = self.index_tx_graph_changeset(&tx_graph);
@@ -285,7 +294,8 @@ where
         ChangeSet { tx_graph, indexer }
     }
 
-    /// Batch insert unconfirmed transactions, filtering out those that are irrelevant.
+    /// Batch insert unconfirmed transactions from a trusted source, filtering out those that are
+    /// irrelevant, without verifying signatures.
     ///
     /// Relevancy is determined by the internal [`Indexer::is_tx_relevant`] implementation of `I`.
     /// A transaction that conflicts with a relevant transaction is also considered relevant.
@@ -294,7 +304,12 @@ where
     /// Items of `txs` are tuples containing the transaction and a *last seen* timestamp. The
     /// *last seen* communicates when the transaction is last seen in the mempool which is used for
     /// conflict-resolution in [`TxGraph`] (refer to [`TxGraph::insert_seen_at`] for details).
-    pub fn batch_insert_relevant_unconfirmed<T: Into<Arc<Transaction>>>(
+    ///
+    /// **Warning**: A malicious chain source can use this to insert forged transactions spending
+    /// our own outputs, and trick the user into replacing them with valid ones. Use
+    /// `batch_insert_relevant_unconfirmed` (requires the `miniscript` feature) unless the source of
+    /// `unconfirmed_txs` is trusted.
+    pub fn batch_insert_relevant_unconfirmed_unverified<T: Into<Arc<Transaction>>>(
         &mut self,
         unconfirmed_txs: impl IntoIterator<Item = (T, u64)>,
     ) -> ChangeSet<A, I::ChangeSet> {
@@ -333,9 +348,12 @@ where
     /// *last seen* communicates when the transaction is last seen in the mempool which is used for
     /// conflict-resolution in [`TxGraph`] (refer to [`TxGraph::insert_seen_at`] for details).
     ///
-    /// To filter out irrelevant transactions, use [`batch_insert_relevant_unconfirmed`] instead.
+    /// Signatures are not verified, so `txs` must come from a trusted source.
     ///
-    /// [`batch_insert_relevant_unconfirmed`]: IndexedTxGraph::batch_insert_relevant_unconfirmed
+    /// To filter out irrelevant transactions, use `batch_insert_relevant_unconfirmed` (requires the
+    /// `miniscript` feature) or [`batch_insert_relevant_unconfirmed_unverified`] instead.
+    ///
+    /// [`batch_insert_relevant_unconfirmed_unverified`]: Self::batch_insert_relevant_unconfirmed_unverified
     pub fn batch_insert_unconfirmed<T: Into<Arc<Transaction>>>(
         &mut self,
         txs: impl IntoIterator<Item = (T, u64)>,

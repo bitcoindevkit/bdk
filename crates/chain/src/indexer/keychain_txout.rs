@@ -200,6 +200,10 @@ impl<K: Clone + Ord + Debug> Indexer for KeychainTxOutIndex<K> {
         self.inner.is_relevant(tx)
     }
 
+    fn is_spk_relevant(&self, script_pubkey: &bitcoin::Script) -> bool {
+        self.inner.is_spk_relevant(script_pubkey)
+    }
+
     /// Looks repeatedly, because a match here widens what the next look can find: revealing an
     /// index replenishes the lookahead past it, bringing spks into the derived set that outputs
     /// already walked past may pay to. Looking once would make the outcome depend on the order the
