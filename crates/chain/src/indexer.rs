@@ -1,6 +1,6 @@
 //! [`Indexer`] provides utilities for indexing transaction data.
 
-use bitcoin::{OutPoint, Transaction, TxOut};
+use bitcoin::{OutPoint, Script, Transaction, TxOut};
 
 use crate::{tx_graph::TxGraph, Merge};
 
@@ -32,6 +32,13 @@ pub trait Indexer {
 
     /// Determines whether the transaction should be included in the index.
     fn is_tx_relevant(&self, tx: &Transaction) -> bool;
+
+    /// Determines whether outputs with the given `script_pubkey` are tracked by the index.
+    ///
+    /// [`IndexedTxGraph`](crate::IndexedTxGraph) verifies the inputs of unconfirmed transactions
+    /// that spend such outputs. Returning `false` for a script pubkey that is
+    /// owned disables this protection against forged transactions.
+    fn is_spk_relevant(&self, script_pubkey: &Script) -> bool;
 
     /// Index everything in `graph` that this indexer has not already accounted for.
     ///

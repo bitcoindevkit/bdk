@@ -83,6 +83,10 @@ impl<I: Clone + Ord + core::fmt::Debug> Indexer for SpkTxOutIndex<I> {
     fn is_tx_relevant(&self, tx: &Transaction) -> bool {
         self.is_relevant(tx)
     }
+
+    fn is_spk_relevant(&self, script_pubkey: &Script) -> bool {
+        self.index_of_spk(script_pubkey).is_some()
+    }
 }
 
 impl<I: Clone + Ord + core::fmt::Debug> SpkTxOutIndex<I> {
