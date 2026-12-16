@@ -23,6 +23,7 @@ miniscript = { version = "13.0.0", optional = true, default-features = false }
 
 # Feature dependencies
 rusqlite = { version = "0.31.0", features = ["bundled"], optional = true }
+sqlite-thin = { version = "0.1.0", features = ["bundled"], optional = true }
 
 [dev-dependencies]
 rand = "0.8"
@@ -37,6 +38,7 @@ std = ["bitcoin/std", "miniscript?/std", "bdk_core/std"]
 serde = ["dep:serde", "bitcoin/serde", "miniscript?/serde", "bdk_core/serde"]
 hashbrown = ["bdk_core/hashbrown"]
 rusqlite = ["std", "dep:rusqlite", "serde"]
+sqlite-thin = ["std", "dep:sqlite-thin", "serde"]
 
 [[bench]]
 name = "canonicalization"

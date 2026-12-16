@@ -94,8 +94,12 @@ jobs:
         run: cargo build --no-default-features --features miniscript
       - name: Build (rusqlite)
         run: cargo build --features rusqlite
+      - name: Build (sqlite-thin)
+        run: cargo build --features sqlite-thin
       - name: Build (all features)
         run: cargo build --all-features
+      - name: Test (sqlite-thin)
+        run: cargo test --features sqlite-thin --lib
       - name: Test (all features)
         run: cargo test --all-features
 
