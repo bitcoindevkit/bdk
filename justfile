@@ -42,6 +42,7 @@ _test-bitcoind_rpc:
 
 _test-chain:
     cargo test -p bdk_chain --all-features
+    cargo test -p bdk_chain --no-default-features --features std --lib --tests
 
 _test-core:
     cargo test -p bdk_core --all-features

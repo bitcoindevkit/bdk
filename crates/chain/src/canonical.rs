@@ -30,7 +30,10 @@ use core::{fmt, ops::RangeBounds};
 use bdk_core::BlockId;
 use bitcoin::{constants::COINBASE_MATURITY, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 
-use crate::{spk_txout::SpkTxOutIndex, Anchor, Balance, CanonicalViewTask, ChainPosition, TxGraph};
+use crate::{
+    spk_txout::SpkTxOutIndex, Anchor, Balance, CanonicalViewTask, ChainPosition, TxGraph,
+    UnverifiedTx,
+};
 
 /// The spend-eligibility classification of a canonical output, produced by
 /// [`CanonicalView::classify_outpoints`].
@@ -211,6 +214,8 @@ pub struct Canonical<A, P> {
     pub(crate) spends: HashMap<OutPoint, Txid>,
     /// The chain tip at the time this view was created.
     pub(crate) tip: BlockId,
+    /// Transactions excluded because they failed verification.
+    pub(crate) unverified: Vec<UnverifiedTx>,
     /// Marker for the anchor type.
     pub(crate) _anchor: core::marker::PhantomData<A>,
 }
@@ -234,12 +239,14 @@ impl<A, P: Clone> Canonical<A, P> {
         order: Vec<Txid>,
         txs: HashMap<Txid, (Arc<Transaction>, P)>,
         spends: HashMap<OutPoint, Txid>,
+        unverified: Vec<UnverifiedTx>,
     ) -> Self {
         Self {
             tip,
             order,
             txs,
             spends,
+            unverified,
             _anchor: core::marker::PhantomData,
         }
     }
@@ -247,6 +254,19 @@ impl<A, P: Clone> Canonical<A, P> {
     /// Get the chain tip used to construct this canonical set.
     pub fn tip(&self) -> BlockId {
         self.tip
+    }
+
+    /// Transactions that are not canonical because one of their inputs failed verification.
+    ///
+    /// These are unconfirmed transactions that would otherwise be canonical. They usually indicate
+    /// a misbehaving chain source: it may be trying to make us replace a transaction we broadcast
+    /// with one that pays an attacker. Their descendants are not canonical either, but are not
+    /// listed. Use [`UnverifiedTx::reason`] to tell forged transactions from ones that merely
+    /// can't be verified, e.g. because the chain source did not provide their previous outputs.
+    ///
+    /// Refer to the [`tx_verify`](crate::tx_verify) module for what is verified.
+    pub fn unverified_txs(&self) -> &[UnverifiedTx] {
+        &self.unverified
     }
 
     /// Get a single canonical transaction by its transaction ID.
@@ -653,6 +673,13 @@ impl<A: Anchor> CanonicalTxs<A> {
     /// queries the chain to verify anchors for transitively anchored transactions and
     /// produces a [`CanonicalView`] with resolved chain positions.
     pub fn view_task<'g>(self, tx_graph: &'g TxGraph<A>) -> CanonicalViewTask<'g, A> {
-        CanonicalViewTask::new(tx_graph, self.tip, self.order, self.txs, self.spends)
+        CanonicalViewTask::new(
+            tx_graph,
+            self.tip,
+            self.order,
+            self.txs,
+            self.spends,
+            self.unverified,
+        )
     }
 }

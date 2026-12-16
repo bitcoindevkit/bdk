@@ -57,6 +57,12 @@
 //!   mempool. If this value is equal to or higher than the transaction's `last_seen` value, then it
 //!   will not be considered canonical.
 //!
+//! Unconfirmed transactions come from chain sources that are not trusted to only return valid
+//! ones. An unconfirmed transaction with an input that fails verification against the output it
+//! spends is not canonical. Only inputs whose previous output is in the graph can be verified, so
+//! chain sources should provide the previous outputs of unconfirmed transactions. Refer to the
+//! [`tx_verify`](crate::tx_verify) module for more.
+//!
 //! # Graph traversal
 //!
 //! You can use [`TxAncestors`]/[`TxDescendants`] to traverse ancestors and descendants of a given
@@ -495,6 +501,32 @@ impl<A> TxGraph<A> {
     }
 }
 
+impl<A> TxGraph<A> {
+    /// Iterates over the transactions with an input that fails verification.
+    ///
+    /// Every full transaction of the graph is checked, whether or not it is canonical or
+    /// confirmed. Only the inputs whose previous output is in the graph are verified. Timelocks are
+    /// only checked against the fields of the transaction, not against the chain. To get the
+    /// transactions that are not canonical because they fail verification, use
+    /// [`Canonical::unverified_txs`](crate::Canonical::unverified_txs) instead.
+    ///
+    /// Refer to the [`tx_verify`] module for what is verified.
+    ///
+    /// [`tx_verify`]: crate::tx_verify
+    pub fn unverified_txs(&self) -> impl Iterator<Item = crate::UnverifiedTx> + '_ {
+        let verifier = crate::tx_verify::Verifier::new();
+        self.full_txs().filter_map(move |tx_node| {
+            let (input_index, reason) = verifier.verify(self, &tx_node.tx, None).err()?;
+            Some(crate::UnverifiedTx {
+                txid: tx_node.txid,
+                tx: tx_node.tx,
+                input_index,
+                reason,
+            })
+        })
+    }
+}
+
 impl<A: Clone + Ord> TxGraph<A> {
     /// Creates an iterator that filters and maps ancestor transactions.
     ///
@@ -659,15 +691,30 @@ impl<A: Anchor> TxGraph<A> {
     /// The witnesses of the newly introduced transaction will be merged with the witnesses of the
     /// original transaction in a way where:
     ///
+    /// * A witness that satisfies the script pubkey it spends has precedence over one that doesn't.
+    ///   Otherwise a chain source could make a transaction fail [verification] by providing a copy
+    ///   of it with an invalid witness. This only applies to inputs that can be verified, which
+    ///   needs the previous outputs they commit to to be in the graph.
     /// * A non-empty witness has precedence over an empty witness.
     /// * A smaller witness has precedence over a larger witness.
     /// * If the witness sizes are the same, we prioritize the two witnesses with lexicographical
     ///   order.
+    ///
+    /// [verification]: crate::tx_verify
     pub fn insert_tx<T: Into<Arc<Transaction>>>(&mut self, tx: T) -> ChangeSet<A> {
+        let tx: Arc<Transaction> = tx.into();
+        let txid = tx.compute_txid();
+        self.insert_tx_with_txid(txid, tx)
+    }
+
+    /// Inserts `tx`, whose txid is `txid`. See [`insert_tx`](Self::insert_tx).
+    fn insert_tx_with_txid(&mut self, txid: Txid, tx: Arc<Transaction>) -> ChangeSet<A> {
         // This returns `Some` only if the merged tx is different to the `original_tx`.
         fn _merge_tx_witnesses(
             original_tx: &Arc<Transaction>,
             other_tx: &Arc<Transaction>,
+            original_satisfied: &[bool],
+            other_satisfied: &[bool],
         ) -> Option<Arc<Transaction>> {
             debug_assert_eq!(
                 original_tx.input.len(),
@@ -675,7 +722,17 @@ impl<A: Anchor> TxGraph<A> {
                 "tx input count must be the same"
             );
             let merged_input = Iterator::zip(original_tx.input.iter(), other_tx.input.iter())
-                .map(|(original_txin, other_txin)| {
+                .enumerate()
+                .map(|(vin, (original_txin, other_txin))| {
+                    if original_txin.witness == other_txin.witness {
+                        return original_txin.clone();
+                    }
+                    // A witness that verifies has precedence over one that doesn't.
+                    match (original_satisfied[vin], other_satisfied[vin]) {
+                        (true, false) => return original_txin.clone(),
+                        (false, true) => return other_txin.clone(),
+                        _ => {}
+                    }
                     let original_key = core::cmp::Reverse((
                         original_txin.witness.is_empty(),
                         original_txin.witness.size(),
@@ -705,19 +762,28 @@ impl<A: Anchor> TxGraph<A> {
             }))
         }
 
-        let tx: Arc<Transaction> = tx.into();
-        let txid = tx.compute_txid();
         let mut changeset = ChangeSet::<A>::default();
+
+        // Allowing updating witnesses of txs.
+        let merged_tx = match self.txs.get(&txid) {
+            Some(TxNodeInternal::Whole(existing_tx)) if existing_tx.as_ref() != tx.as_ref() => {
+                let verifier = crate::tx_verify::Verifier::new();
+                _merge_tx_witnesses(
+                    existing_tx,
+                    &tx,
+                    &verifier.satisfied_inputs(self, existing_tx),
+                    &verifier.satisfied_inputs(self, &tx),
+                )
+            }
+            _ => None,
+        };
 
         let tx_node = self.txs.entry(txid).or_default();
         match tx_node {
             TxNodeInternal::Whole(existing_tx) => {
-                if existing_tx.as_ref() != tx.as_ref() {
-                    // Allowing updating witnesses of txs.
-                    if let Some(merged_tx) = _merge_tx_witnesses(existing_tx, &tx) {
-                        *existing_tx = merged_tx.clone();
-                        changeset.txs.insert(merged_tx);
-                    }
+                if let Some(merged_tx) = merged_tx {
+                    *existing_tx = merged_tx.clone();
+                    changeset.txs.insert(merged_tx);
                 }
             }
             partial_tx => {
@@ -932,12 +998,25 @@ impl<A: Anchor> TxGraph<A> {
     /// will be stored but will not be considered canonical. See [`TxUpdate`] for more details.
     pub fn apply_update(&mut self, update: TxUpdate<A>) -> ChangeSet<A> {
         let mut changeset = ChangeSet::<A>::default();
-        for tx in update.txs {
-            changeset.merge(self.insert_tx(tx));
+        let txs = update
+            .txs
+            .into_iter()
+            .map(|tx| (tx.compute_txid(), tx))
+            .collect::<Vec<_>>();
+        for (txid, tx) in &txs {
+            changeset.merge(self.insert_tx_with_txid(*txid, tx.clone()));
         }
         for (outpoint, txout) in update.txouts {
             changeset.merge(self.insert_txout(outpoint, txout));
         }
+        changeset.merge(self.reinsert_unmerged_txs(txs));
+        // A tx whose witnesses were merged again by `reinsert_unmerged_txs` was also recorded with
+        // the witnesses of its first insertion. Only keep the copy that the graph ended up with:
+        // persistence stores one copy per txid, so the superseded one could be the one stored.
+        changeset.txs.retain(|tx| {
+            self.get_tx(tx.compute_txid())
+                .is_some_and(|graph_tx| graph_tx == *tx)
+        });
         for (anchor, txid) in update.anchors {
             changeset.merge(self.insert_anchor(txid, anchor));
         }
@@ -946,6 +1025,24 @@ impl<A: Anchor> TxGraph<A> {
         }
         for (txid, evicted_at) in update.evicted_ats {
             changeset.merge(self.insert_evicted_at(txid, evicted_at));
+        }
+        changeset
+    }
+
+    /// Inserts again the transactions of a batch that differ from the copy held by the graph.
+    ///
+    /// Which witness wins a merge depends on whether it verifies, which needs previous outputs
+    /// that may only have been inserted later in the batch. Inserting again once the whole batch
+    /// is known makes the result independent of the order of the batch.
+    fn reinsert_unmerged_txs(
+        &mut self,
+        txs: impl IntoIterator<Item = (Txid, Arc<Transaction>)>,
+    ) -> ChangeSet<A> {
+        let mut changeset = ChangeSet::<A>::default();
+        for (txid, tx) in txs {
+            if self.get_tx(txid).is_some_and(|graph_tx| graph_tx != tx) {
+                changeset.merge(self.insert_tx_with_txid(txid, tx));
+            }
         }
         changeset
     }
@@ -971,12 +1068,18 @@ impl<A: Anchor> TxGraph<A> {
 
     /// Applies [`ChangeSet`] to [`TxGraph`].
     pub fn apply_changeset(&mut self, changeset: ChangeSet<A>) {
-        for tx in changeset.txs {
-            let _ = self.insert_tx(tx);
+        let txs = changeset
+            .txs
+            .into_iter()
+            .map(|tx| (tx.compute_txid(), tx))
+            .collect::<Vec<_>>();
+        for (txid, tx) in &txs {
+            let _ = self.insert_tx_with_txid(*txid, tx.clone());
         }
         for (outpoint, txout) in changeset.txouts {
             let _ = self.insert_txout(outpoint, txout);
         }
+        let _ = self.reinsert_unmerged_txs(txs);
         for (anchor, txid) in changeset.anchors {
             let _ = self.insert_anchor(txid, anchor);
         }

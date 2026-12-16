@@ -6,9 +6,14 @@ use bitcoin::{
     absolute, constants, hashes::Hash, key::Secp256k1, transaction, Amount, BlockHash, Network,
     OutPoint, ScriptBuf, Transaction, TxIn, TxOut,
 };
-use criterion::{criterion_group, criterion_main, Criterion};
+use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use miniscript::{Descriptor, DescriptorPublicKey};
 use std::sync::Arc;
+
+// Helpers to sign transactions, shared with the tests.
+#[path = "../tests/common/test_wallet.rs"]
+mod test_wallet;
+use test_wallet::{owner_key, owner_master, psbt_for, sign_psbt};
 
 type Keychain = ();
 type KeychainTxGraph = IndexedTxGraph<ConfirmationBlockTime, KeychainTxOutIndex<Keychain>>;
@@ -73,8 +78,23 @@ fn add_ancestor_tx(graph: &mut KeychainTxGraph, block_id: BlockId, locktime: u32
     OutPoint { txid, vout: 0 }
 }
 
+/// Signs the inputs of `tx` that spend outputs owned by the indexer of `graph`.
+///
+/// Unconfirmed transactions are only canonical if their inputs verify.
+fn sign(graph: &KeychainTxGraph, tx: Transaction) -> Transaction {
+    sign_psbt(psbt_for(graph, tx, &[]), &[owner_master()])
+}
+
 fn setup<F: Fn(&mut KeychainTxGraph, &LocalChain)>(f: F) -> (KeychainTxGraph, LocalChain) {
-    const DESC: &str = "tr([ab28dc00/86h/1h/0h]tpubDCdDtzAMZZrkwKBxwNcGCqe4FRydeD9rfMisoi7qLdraG79YohRfPW4YgdKQhpgASdvh612xXNY5xYzoqnyCgPbkpK4LSVcH5Xv4cK7johH/0/*)";
+    setup_with_descriptor(&format!("tr({})", owner_key(0)), f)
+}
+
+/// Sets up a graph that tracks `descriptor`, whose keys must be derived from [`owner_master`] so
+/// that transactions can be signed.
+fn setup_with_descriptor<F: Fn(&mut KeychainTxGraph, &LocalChain)>(
+    descriptor: &str,
+    f: F,
+) -> (KeychainTxGraph, LocalChain) {
     let cp = CheckPoint::from_blocks(
         [genesis_block_id(), tip_block_id()]
             .into_iter()
@@ -84,7 +104,7 @@ fn setup<F: Fn(&mut KeychainTxGraph, &LocalChain)>(f: F) -> (KeychainTxGraph, Lo
     let chain = LocalChain::from_tip(cp).unwrap();
 
     let (desc, _) =
-        <Descriptor<DescriptorPublicKey>>::parse_descriptor(&Secp256k1::new(), DESC).unwrap();
+        <Descriptor<DescriptorPublicKey>>::parse_descriptor(&Secp256k1::new(), descriptor).unwrap();
     let mut index = KeychainTxOutIndex::new(10, true);
     index.insert_descriptor((), desc).unwrap();
     let mut tx_graph = KeychainTxGraph::new(index);
@@ -129,6 +149,7 @@ pub fn many_conflicting_unconfirmed(c: &mut Criterion) {
                 }],
                 ..new_tx(i)
             };
+            let tx = sign(tx_graph, tx);
             let mut update = TxUpdate::default();
             update.seen_ats = [(tx.compute_txid(), i as u64)].into();
             update.txs = vec![Arc::new(tx)];
@@ -164,6 +185,8 @@ pub fn many_chained_unconfirmed(c: &mut Criterion) {
                 }],
                 ..new_tx(i)
             };
+            // Only the first tx spends an owned output, the others spend `TxOut::NULL`.
+            let tx = sign(tx_graph, tx);
             let txid = tx.compute_txid();
             let mut update = TxUpdate::default();
             update.seen_ats = [(txid, i as u64)].into();
@@ -214,6 +237,7 @@ pub fn nested_conflicts(c: &mut Criterion) {
                         }],
                         ..new_tx(conflict_i as _)
                     };
+                    let tx = sign(tx_graph, tx);
                     let txid = tx.compute_txid();
                     prev_ops.push(OutPoint::new(txid, 0));
                     let _ = tx_graph.insert_seen_at(txid, last_seen as _);
@@ -236,10 +260,59 @@ pub fn nested_conflicts(c: &mut Criterion) {
     });
 }
 
+/// Canonicalization verifies the inputs of unconfirmed transactions. This measures its cost for
+/// unconfirmed transactions that don't conflict, by number of transactions and of inputs, for key
+/// spends of taproot and segwit v0 outputs.
+pub fn verify_unconfirmed_inputs(c: &mut Criterion) {
+    let mut group = c.benchmark_group("verify_unconfirmed_inputs");
+    for kind in ["tr", "wpkh"] {
+        for (tx_count, input_count) in [(100, 1), (10, 100), (1, 1000)] {
+            let descriptor = format!("{kind}({})", owner_key(0));
+            let (tx_graph, chain) =
+                std::hint::black_box(setup_with_descriptor(&descriptor, |tx_graph, _chain| {
+                    let spk_1 = spk_at_index(&tx_graph.index, 1);
+                    for tx_i in 0..tx_count {
+                        let input = (0..input_count)
+                            .map(|input_i| TxIn {
+                                previous_output: add_ancestor_tx(
+                                    tx_graph,
+                                    tip_block_id(),
+                                    tx_i * input_count + input_i,
+                                ),
+                                ..Default::default()
+                            })
+                            .collect();
+                        let tx = Transaction {
+                            input,
+                            output: vec![TxOut {
+                                value: Amount::ONE_BTC,
+                                script_pubkey: spk_1.clone(),
+                            }],
+                            ..new_tx(tx_i)
+                        };
+                        let tx = sign(tx_graph, tx);
+                        let mut update = TxUpdate::default();
+                        update.seen_ats = [(tx.compute_txid(), tx_i as u64)].into();
+                        update.txs = vec![Arc::new(tx)];
+                        let _ = tx_graph.apply_update(update);
+                    }
+                }));
+            // Every funding tx and every unconfirmed tx is canonical.
+            let exp_txs = (tx_count * input_count + tx_count) as usize;
+            group.bench_function(
+                BenchmarkId::new(kind, format!("{tx_count}tx×{input_count}in")),
+                |b| b.iter(|| run_list_canonical_txs(&tx_graph, &chain, exp_txs)),
+            );
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     many_conflicting_unconfirmed,
     many_chained_unconfirmed,
     nested_conflicts,
+    verify_unconfirmed_inputs,
 );
 criterion_main!(benches);

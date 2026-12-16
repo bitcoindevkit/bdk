@@ -6,8 +6,12 @@ use std::collections::HashMap;
 
 use bdk_chain::{spk_txout::SpkTxOutIndex, tx_graph::TxGraph, Anchor, CanonicalParams};
 use bitcoin::{
-    locktime::absolute::LockTime, secp256k1::Secp256k1, transaction, Amount, OutPoint, ScriptBuf,
-    Sequence, Transaction, TxIn, TxOut, Txid, Witness,
+    bip32::{ChildNumber, Xpriv},
+    ecdsa,
+    locktime::absolute::LockTime,
+    secp256k1::{All, Message, Secp256k1, SecretKey},
+    sighash::{EcdsaSighashType, SighashCache},
+    transaction, Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
 };
 use miniscript::Descriptor;
 
@@ -60,12 +64,35 @@ pub struct TxTemplateEnv<'a, A> {
     pub canonicalization_params: CanonicalParams,
 }
 
+/// The descriptor of the script pubkeys of the [`TxTemplateEnv::indexer`]: `wpkh(<xprv>/1/0/*)`.
+const DESCRIPTOR: &str = DESCRIPTORS[2];
+
+/// The secret key of the script pubkey at `index` of the [`TxTemplateEnv::indexer`].
+fn secret_key(secp: &Secp256k1<All>, index: u32) -> SecretKey {
+    // The extended private key follows the key origin, and is derived at `1/0/<index>`.
+    let xprv = DESCRIPTOR
+        .split(']')
+        .nth(1)
+        .and_then(|key| key.split('/').next())
+        .expect("descriptor has a key with an origin");
+    let path = [1, 0, index].map(|i| ChildNumber::from_normal_idx(i).expect("normal index"));
+    xprv.parse::<Xpriv>()
+        .expect("valid xprv")
+        .derive_priv(secp, &path)
+        .expect("can derive")
+        .private_key
+}
+
+/// Builds a [`TxGraph`] from `tx_templates`.
+///
+/// Inputs that spend a script pubkey of the indexer are signed: an unconfirmed transaction is only
+/// canonical if its inputs verify.
 #[allow(dead_code)]
 pub fn init_graph<'a, A: Anchor + Clone + 'a>(
     tx_templates: impl IntoIterator<Item = &'a TxTemplate<'a, A>>,
 ) -> TxTemplateEnv<'a, A> {
-    let (descriptor, _) =
-        Descriptor::parse_descriptor(&Secp256k1::signing_only(), DESCRIPTORS[2]).unwrap();
+    let secp = Secp256k1::new();
+    let (descriptor, _) = Descriptor::parse_descriptor(&secp, DESCRIPTOR).unwrap();
     let mut tx_graph = TxGraph::<A>::default();
     let mut indexer = SpkTxOutIndex::default();
     (0..10).for_each(|index| {
@@ -81,7 +108,7 @@ pub fn init_graph<'a, A: Anchor + Clone + 'a>(
 
     let mut canonicalization_params = CanonicalParams::default();
     for (bogus_txin_vout, tx_tmp) in tx_templates.into_iter().enumerate() {
-        let tx = Transaction {
+        let mut tx = Transaction {
             version: transaction::Version::non_standard(0),
             lock_time: LockTime::ZERO,
             input: tx_tmp
@@ -135,6 +162,25 @@ pub fn init_graph<'a, A: Anchor + Clone + 'a>(
                 })
                 .collect(),
         };
+
+        for vin in 0..tx.input.len() {
+            let Some(prevout) = tx_graph.get_txout(tx.input[vin].previous_output) else {
+                continue;
+            };
+            let Some(&index) = indexer.index_of_spk(&prevout.script_pubkey) else {
+                continue;
+            };
+            let secret_key = secret_key(&secp, index);
+            let sighash_type = EcdsaSighashType::All;
+            let sighash = SighashCache::new(&tx)
+                .p2wpkh_signature_hash(vin, &prevout.script_pubkey, prevout.value, sighash_type)
+                .expect("input exists and spends P2WPKH");
+            let signature = ecdsa::Signature {
+                signature: secp.sign_ecdsa(&Message::from(sighash), &secret_key),
+                sighash_type,
+            };
+            tx.input[vin].witness = Witness::p2wpkh(&signature, &secret_key.public_key(&secp));
+        }
 
         let txid = tx.compute_txid();
         if tx_tmp.assume_canonical {
