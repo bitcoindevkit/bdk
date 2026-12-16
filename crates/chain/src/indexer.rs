@@ -1,5 +1,6 @@
 //! [`Indexer`] provides utilities for indexing transaction data.
 
+use alloc::vec::Vec;
 use bitcoin::{OutPoint, Transaction, TxOut};
 
 use crate::{tx_graph::TxGraph, Merge};
@@ -33,26 +34,39 @@ pub trait Indexer {
     /// Determines whether the transaction should be included in the index.
     fn is_tx_relevant(&self, tx: &Transaction) -> bool;
 
-    /// Index everything in `graph` that this indexer has not already accounted for.
+    /// Index a batch of transactions and floating outputs as a whole.
     ///
-    /// The default implementation offers every full transaction and floating output to
+    /// The default implementation offers every transaction and floating output to
     /// [`index_tx`](Self::index_tx) and [`index_txout`](Self::index_txout) exactly once, which is
     /// all an indexer needs when what it recognizes is fixed up front.
     ///
     /// Override this when a match can *widen* what the indexer recognizes, so that an output
-    /// offered earlier in the walk could match on a later look. Only the indexer knows when its
+    /// offered earlier in the batch could match on a later look. Only the indexer knows when its
     /// recognition set has stopped growing, so only the indexer can decide when to stop looking.
-    fn rescan<A>(&mut self, graph: &TxGraph<A>) -> Self::ChangeSet
+    fn index_txs(&mut self, txs: &[&Transaction], txouts: &[(OutPoint, &TxOut)]) -> Self::ChangeSet
     where
         Self::ChangeSet: Merge,
     {
         let mut changeset = Self::ChangeSet::default();
-        for tx in graph.full_txs() {
-            changeset.merge(self.index_tx(&tx));
+        for tx in txs {
+            changeset.merge(self.index_tx(tx));
         }
-        for (op, txout) in graph.floating_txouts() {
+        for &(op, txout) in txouts {
             changeset.merge(self.index_txout(op, txout));
         }
         changeset
+    }
+
+    /// Index everything in `graph` that this indexer has not already accounted for.
+    ///
+    /// This passes the whole graph to [`index_txs`](Self::index_txs).
+    fn rescan<A>(&mut self, graph: &TxGraph<A>) -> Self::ChangeSet
+    where
+        Self::ChangeSet: Merge,
+    {
+        let full_txs: Vec<_> = graph.full_txs().collect();
+        let txs: Vec<&Transaction> = full_txs.iter().map(|node| node.tx.as_ref()).collect();
+        let txouts: Vec<(OutPoint, &TxOut)> = graph.floating_txouts().collect();
+        self.index_txs(&txs, &txouts)
     }
 }

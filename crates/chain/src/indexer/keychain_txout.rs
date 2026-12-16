@@ -8,7 +8,6 @@ use crate::{
     spk_client::{FullScanRequestBuilder, SyncRequestBuilder},
     spk_iter::BIP32_MAX_INDEX,
     spk_txout::SpkTxOutIndex,
-    tx_graph::TxGraph,
     DescriptorExt, DescriptorId, Indexed, Indexer, KeychainIndexed, SpkIterator,
 };
 use alloc::{borrow::ToOwned, vec::Vec};
@@ -202,18 +201,22 @@ impl<K: Clone + Ord + Debug> Indexer for KeychainTxOutIndex<K> {
 
     /// Looks repeatedly, because a match here widens what the next look can find: revealing an
     /// index replenishes the lookahead past it, bringing spks into the derived set that outputs
-    /// already walked past may pay to. Looking once would make the outcome depend on the order the
-    /// graph happens to yield its transactions.
-    fn rescan<A>(&mut self, graph: &TxGraph<A>) -> Self::ChangeSet {
+    /// already walked past may pay to. Looking once would make the outcome depend on the order of
+    /// the batch.
+    fn index_txs(
+        &mut self,
+        txs: &[&Transaction],
+        txouts: &[(OutPoint, &TxOut)],
+    ) -> Self::ChangeSet {
         let mut changeset = ChangeSet::default();
         loop {
             // The frontier, not `changeset.is_empty()`: the changeset also carries staged spk cache
             // entries, which move without the frontier moving and would buy a pointless extra look.
             let frontier = self.last_revealed.clone();
-            for tx in graph.full_txs() {
-                changeset.merge(self.index_tx(&tx));
+            for tx in txs {
+                changeset.merge(self.index_tx(tx));
             }
-            for (op, txout) in graph.floating_txouts() {
+            for &(op, txout) in txouts {
                 changeset.merge(self.index_txout(op, txout));
             }
             if self.last_revealed == frontier {

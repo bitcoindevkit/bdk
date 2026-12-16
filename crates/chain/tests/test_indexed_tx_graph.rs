@@ -20,8 +20,11 @@ use bdk_testenv::{
     TestEnv,
 };
 use bitcoin::{
-    secp256k1::Secp256k1, Address, Amount, BlockHash, Network, OutPoint, ScriptBuf, Transaction,
-    TxIn, TxOut, Txid,
+    block::{Header, Version as BlockVersion},
+    hashes::Hash,
+    secp256k1::Secp256k1,
+    Address, Amount, Block, BlockHash, CompactTarget, Network, OutPoint, ScriptBuf, Transaction,
+    TxIn, TxMerkleNode, TxOut, Txid,
 };
 use miniscript::Descriptor;
 
@@ -363,6 +366,70 @@ fn reindex_reaches_fixed_point() {
         graph.reindex().is_empty(),
         "reindexing an already-reindexed graph must find nothing new",
     );
+}
+
+/// The incremental insert paths must not depend on the order of the transactions they are given.
+///
+/// `far` is outside the initial lookahead window and only comes into range once `near` is
+/// revealed. Both are passed in the same batch with `far` first, so a single pass would miss it.
+#[test]
+fn insert_relevant_batch_reaches_fixed_point() {
+    let (descriptor, _) = Descriptor::parse_descriptor(&Secp256k1::signing_only(), DESCRIPTORS[0])
+        .expect("must be valid");
+
+    let lookahead = 10;
+    let near = lookahead - 1;
+    let far = lookahead + 5;
+
+    let pay_to = |index: u32, lock_time: u32| Transaction {
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: descriptor
+                .at_derivation_index(index)
+                .unwrap()
+                .script_pubkey(),
+        }],
+        ..new_tx(lock_time)
+    };
+    let txs = [pay_to(far, 1), pay_to(near, 2)];
+    let far_op = OutPoint::new(txs[0].compute_txid(), 0);
+
+    let new_graph = || {
+        let mut indexer = KeychainTxOutIndex::<()>::new(lookahead, true);
+        assert!(indexer.insert_descriptor((), descriptor.clone()).unwrap());
+        IndexedTxGraph::<ConfirmationBlockTime, _>::new(indexer)
+    };
+
+    let block = Block {
+        header: Header {
+            version: BlockVersion::ONE,
+            prev_blockhash: BlockHash::all_zeros(),
+            merkle_root: TxMerkleNode::all_zeros(),
+            time: 0,
+            bits: CompactTarget::from_consensus(0x207fffff),
+            nonce: 0,
+        },
+        txdata: txs.to_vec(),
+    };
+    let anchor = ConfirmationBlockTime {
+        block_id: block_id!(1, "B"),
+        confirmation_time: 0,
+    };
+
+    let mut by_block = new_graph();
+    let _ = by_block.apply_block_relevant(&block, 1);
+
+    let mut by_batch = new_graph();
+    let _ = by_batch.batch_insert_relevant(txs.iter().map(|tx| (tx.clone(), [anchor])));
+
+    let mut by_unconfirmed = new_graph();
+    let _ = by_unconfirmed.batch_insert_relevant_unconfirmed(txs.iter().map(|tx| (tx.clone(), 0)));
+
+    for graph in [by_block, by_batch, by_unconfirmed] {
+        assert_eq!(graph.index.last_revealed_index(()), Some(far));
+        assert!(graph.index.txout(far_op).is_some());
+        assert!(graph.graph().get_tx(far_op.txid).is_some());
+    }
 }
 
 /// Ensure consistency IndexedTxGraph list_* and balance methods. These methods lists
