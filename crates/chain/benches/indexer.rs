@@ -111,7 +111,7 @@ pub fn reindex_tx_graph(c: &mut Criterion) {
             let mut update = TxUpdate::default();
             update.seen_ats = [(txid, i as u64)].into();
             update.txs = vec![Arc::new(tx)];
-            let _ = graph.apply_update(update);
+            let _ = graph.apply_update_unverified(update);
         }
         // Reveal some SPKs
         let _ = graph.index.reveal_to_target((), LAST_REVEALED);

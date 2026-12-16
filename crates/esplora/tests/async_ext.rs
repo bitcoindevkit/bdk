@@ -112,7 +112,8 @@ pub async fn detect_receive_tx_cancel() -> anyhow::Result<()> {
             .any(|tx| tx.compute_txid() == send_txid),
         "sync response must include the send_tx"
     );
-    let changeset = graph.apply_update(sync_response.tx_update.clone());
+    let (changeset, rejected) = graph.apply_update(&chain, sync_response.tx_update.clone());
+    assert!(rejected.is_empty());
     assert!(
         changeset.tx_graph.txs.contains(&send_tx),
         "tx graph must deem send_tx relevant and include it"
@@ -141,7 +142,8 @@ pub async fn detect_receive_tx_cancel() -> anyhow::Result<()> {
             .any(|(txid, _)| *txid == send_txid),
         "sync response must track send_tx as missing from mempool"
     );
-    let changeset = graph.apply_update(sync_response.tx_update.clone());
+    let (changeset, rejected) = graph.apply_update(&chain, sync_response.tx_update.clone());
+    assert!(rejected.is_empty());
     assert!(
         changeset.tx_graph.last_evicted.contains_key(&send_txid),
         "tx graph must track send_tx as missing"

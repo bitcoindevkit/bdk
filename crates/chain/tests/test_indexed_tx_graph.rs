@@ -136,9 +136,10 @@ fn relevant_conflicts() -> anyhow::Result<()> {
                     Ok((tx, 0))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let _ = self
+            let (_, rejected) = self
                 .graph
                 .batch_insert_relevant_unconfirmed(unconfirmed_txs);
+            assert!(rejected.is_empty());
             Ok(())
         }
 
@@ -526,8 +527,9 @@ fn test_list_owned_txouts() {
             )
         }));
 
-    let _ =
-        graph.batch_insert_relevant_unconfirmed([&tx4, &tx5].iter().map(|&tx| (tx.clone(), 100)));
+    let _ = graph.batch_insert_relevant_unconfirmed_unverified(
+        [&tx4, &tx5].iter().map(|&tx| (tx.clone(), 100)),
+    );
 
     // A helper lambda to extract and filter data from the graph.
     let fetch =

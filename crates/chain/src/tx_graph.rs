@@ -744,6 +744,8 @@ impl<A: Anchor> TxGraph<A> {
     /// Items of `txs` are tuples containing the transaction and a *last seen* timestamp. The
     /// *last seen* communicates when the transaction is last seen in mempool which is used for
     /// conflict-resolution (refer to [`TxGraph::insert_seen_at`] for details).
+    ///
+    /// Signatures are not verified, so `txs` must come from a trusted source.
     pub fn batch_insert_unconfirmed<T: Into<Arc<Transaction>>>(
         &mut self,
         txs: impl IntoIterator<Item = (T, u64)>,
@@ -930,6 +932,10 @@ impl<A: Anchor> TxGraph<A> {
     ///
     /// **Note**: Transactions in the `update` without temporal context (anchors or seen_ats)
     /// will be stored but will not be considered canonical. See [`TxUpdate`] for more details.
+    ///
+    /// **Warning**: Signatures are not verified, as [`TxGraph`] doesn't know which outputs are
+    /// ours. Apply updates from untrusted sources with
+    /// [`IndexedTxGraph`](crate::IndexedTxGraph) instead.
     pub fn apply_update(&mut self, update: TxUpdate<A>) -> ChangeSet<A> {
         let mut changeset = ChangeSet::<A>::default();
         for tx in update.txs {

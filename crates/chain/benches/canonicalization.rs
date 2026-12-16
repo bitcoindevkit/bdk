@@ -132,7 +132,7 @@ pub fn many_conflicting_unconfirmed(c: &mut Criterion) {
             let mut update = TxUpdate::default();
             update.seen_ats = [(tx.compute_txid(), i as u64)].into();
             update.txs = vec![Arc::new(tx)];
-            let _ = tx_graph.apply_update(update);
+            let _ = tx_graph.apply_update_unverified(update);
         }
     }));
     c.bench_function("many_conflicting_unconfirmed::list_canonical_txs", {
@@ -168,7 +168,7 @@ pub fn many_chained_unconfirmed(c: &mut Criterion) {
             let mut update = TxUpdate::default();
             update.seen_ats = [(txid, i as u64)].into();
             update.txs = vec![Arc::new(tx)];
-            let _ = tx_graph.apply_update(update);
+            let _ = tx_graph.apply_update_unverified(update);
             // Store the next prevout.
             previous_output = OutPoint::new(txid, 0);
         }
