@@ -68,9 +68,9 @@ impl<A: Anchor, I: Indexer> IndexedTxGraph<A, I> {
         self.index.is_tx_relevant(tx)
             || self
                 .graph
-                .direct_conflicts(tx)
-                .filter_map(|(_, txid)| self.graph.get_tx(txid))
-                .any(|tx| self.index.is_tx_relevant(&tx))
+                .walk_conflicts(tx, |_, txid| Some(txid))
+                .filter_map(|txid| self.graph.get_tx(txid))
+                .any(|conflict| self.index.is_tx_relevant(&conflict))
     }
 }
 
@@ -263,7 +263,12 @@ where
         //    returns true or not. (in a second loop).
         let txs = txs
             .into_iter()
-            .map(|(tx, anchors)| (<T as Into<Arc<Transaction>>>::into(tx), anchors))
+            .map(|(tx, anchors)| {
+                (
+                    <T as Into<Arc<Transaction>>>::into(tx),
+                    anchors.into_iter().collect::<Vec<_>>(),
+                )
+            })
             .collect::<Vec<_>>();
 
         let mut indexer = I::ChangeSet::default();
@@ -272,12 +277,23 @@ where
         }
 
         let mut tx_graph = tx_graph::ChangeSet::default();
-        for (tx, anchors) in txs {
-            if self.is_tx_or_conflict_relevant(&tx) {
+        // Insert directly relevant transactions first so batch order cannot hide conflicts.
+        for (tx, anchors) in &txs {
+            if self.index.is_tx_relevant(tx) {
                 let txid = tx.compute_txid();
                 tx_graph.merge(self.graph.insert_tx(tx.clone()));
                 for anchor in anchors {
-                    tx_graph.merge(self.graph.insert_anchor(txid, anchor));
+                    tx_graph.merge(self.graph.insert_anchor(txid, anchor.clone()));
+                }
+            }
+        }
+        // Then insert conflicts against relevant transactions now present in the graph.
+        for (tx, anchors) in &txs {
+            if !self.index.is_tx_relevant(tx) && self.is_tx_or_conflict_relevant(tx) {
+                let txid = tx.compute_txid();
+                tx_graph.merge(self.graph.insert_tx(tx.clone()));
+                for anchor in anchors {
+                    tx_graph.merge(self.graph.insert_anchor(txid, anchor.clone()));
                 }
             }
         }
@@ -314,12 +330,21 @@ where
             indexer.merge(self.index.index_tx(tx));
         }
 
-        let graph = self.graph.batch_insert_unconfirmed(
-            txs.into_iter()
-                .filter(|(tx, _)| self.is_tx_or_conflict_relevant(tx))
-                .map(|(tx, seen_at)| (tx.clone(), seen_at))
-                .collect::<Vec<_>>(),
-        );
+        let mut graph = tx_graph::ChangeSet::default();
+        // Insert directly relevant transactions first, followed by their same-batch conflicts.
+        let directly_relevant = txs
+            .iter()
+            .filter(|(tx, _)| self.index.is_tx_relevant(tx))
+            .cloned()
+            .collect::<Vec<_>>();
+        graph.merge(self.graph.batch_insert_unconfirmed(directly_relevant));
+
+        let conflict_relevant = txs
+            .iter()
+            .filter(|(tx, _)| !self.index.is_tx_relevant(tx) && self.is_tx_or_conflict_relevant(tx))
+            .cloned()
+            .collect::<Vec<_>>();
+        graph.merge(self.graph.batch_insert_unconfirmed(conflict_relevant));
 
         ChangeSet {
             tx_graph: graph,

@@ -951,3 +951,79 @@ fn test_get_chain_position() {
     .into_iter()
     .for_each(|t| run(&chain, &mut graph, t));
 }
+
+fn conflict_test_tx(input: OutPoint, script: ScriptBuf, lock_time: u32) -> Transaction {
+    Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::from_consensus(lock_time),
+        input: vec![TxIn {
+            previous_output: input,
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(10_000),
+            script_pubkey: script,
+        }],
+    }
+}
+
+fn conflict_test_graph() -> IndexedTxGraph<ConfirmationBlockTime, SpkTxOutIndex<u32>> {
+    let mut index = SpkTxOutIndex::default();
+    let _ = index.insert_spk(0, ScriptBuf::from_bytes(vec![0x51]));
+    IndexedTxGraph::new(index)
+}
+
+#[test]
+fn relevant_conflicts_include_transitive_descendants() {
+    let mut graph = conflict_test_graph();
+    let input = OutPoint::new(hash!("coin"), 0);
+    let parent = conflict_test_tx(input, ScriptBuf::from_bytes(vec![0x52, 1]), 1);
+    let child = conflict_test_tx(
+        OutPoint::new(parent.compute_txid(), 0),
+        ScriptBuf::from_bytes(vec![0x51]),
+        2,
+    );
+    let _ = graph.insert_tx(parent);
+    let _ = graph.batch_insert_relevant_unconfirmed([(child, 100)]);
+
+    let conflict = conflict_test_tx(input, ScriptBuf::from_bytes(vec![0x52, 2]), 3);
+    let conflict_txid = conflict.compute_txid();
+    let _ = graph.batch_insert_relevant_unconfirmed([(conflict, 200)]);
+
+    assert!(graph.graph().get_tx(conflict_txid).is_some());
+}
+
+#[test]
+fn relevant_unconfirmed_conflicts_in_same_batch_are_kept() {
+    let input = OutPoint::new(hash!("coin"), 0);
+    let relevant = conflict_test_tx(input, ScriptBuf::from_bytes(vec![0x51]), 1);
+    let conflict = conflict_test_tx(input, ScriptBuf::from_bytes(vec![0x52, 2]), 2);
+    let conflict_txid = conflict.compute_txid();
+
+    let mut graph = conflict_test_graph();
+    let _ = graph.batch_insert_relevant_unconfirmed([(relevant, 100), (conflict, 200)]);
+
+    assert!(graph.graph().get_tx(conflict_txid).is_some());
+}
+
+#[test]
+fn relevant_conflicts_in_same_batch_are_order_independent() {
+    let input = OutPoint::new(hash!("coin"), 0);
+    let relevant = conflict_test_tx(input, ScriptBuf::from_bytes(vec![0x51]), 1);
+    let conflict = conflict_test_tx(input, ScriptBuf::from_bytes(vec![0x52, 2]), 2);
+    let conflict_txid = conflict.compute_txid();
+
+    let mut conflict_first = conflict_test_graph();
+    let _ = conflict_first.batch_insert_relevant([
+        (conflict.clone(), Vec::<ConfirmationBlockTime>::new()),
+        (relevant.clone(), Vec::<ConfirmationBlockTime>::new()),
+    ]);
+    assert!(conflict_first.graph().get_tx(conflict_txid).is_some());
+
+    let mut relevant_first = conflict_test_graph();
+    let _ = relevant_first.batch_insert_relevant([
+        (relevant, Vec::<ConfirmationBlockTime>::new()),
+        (conflict, Vec::<ConfirmationBlockTime>::new()),
+    ]);
+    assert!(relevant_first.graph().get_tx(conflict_txid).is_some());
+}
