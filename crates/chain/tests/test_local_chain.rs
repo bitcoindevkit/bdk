@@ -1435,3 +1435,23 @@ fn merge_chains_with_prev_blockhash() {
     .into_iter()
     .for_each(TestLocalChain::run);
 }
+
+#[test]
+fn placeholder_agreement_preserves_checkpoint() {
+    let h0 = header(BlockHash::all_zeros());
+    let h1 = header(h0.block_hash());
+    let h2 = header(h1.block_hash());
+    let h3 = header(h2.block_hash());
+    let h4 = header(h3.block_hash());
+
+    let tip = CheckPoint::from_blocks([(0, h0), (1, h1), (2, h2), (3, h3)]).unwrap();
+    let mut chain = LocalChain::from_tip(tip.clone()).unwrap();
+    let mut replay = LocalChain::from_tip(tip).unwrap();
+
+    let update = chain.get(2).unwrap().push(4, h4).unwrap();
+    let changeset = chain.apply_update(update).unwrap();
+
+    assert!(chain.get(3).is_some(), "checkpoint at height 3 disappeared");
+    replay.apply_changeset(&changeset).unwrap();
+    assert_eq!(chain, replay);
+}

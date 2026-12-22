@@ -870,6 +870,9 @@ where
                     }
                     point_of_agreement_found = true;
                     prev_orig_was_invalidated = false;
+                    if !o.is_placeholder() && u.is_placeholder() {
+                        is_update_height_superset_of_original = false;
+                    }
                     // OPTIMIZATION 2 -- if we have the same underlying pointer at this point, we
                     // can guarantee that no older blocks are introduced.
                     if o.source_checkpoint().eq_ptr(&u.source_checkpoint()) {
