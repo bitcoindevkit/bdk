@@ -188,3 +188,76 @@ fn test_assumed_canonical_scenarios() {
         );
     }
 }
+
+#[test]
+fn test_assumed_ancestor_of_directly_anchored_descendant() {
+    let local_chain = local_chain![
+        (0, hash!("genesis")),
+        (1, hash!("block1")),
+        (2, hash!("block2")),
+        (3, hash!("block3")),
+        (4, hash!("block4")),
+        (5, hash!("block5"))
+    ];
+    let chain_tip = local_chain.tip().block_id();
+
+    let tx_templates = [
+        TxTemplate {
+            tx_name: "txA",
+            inputs: &[TxInTemplate::Bogus],
+            outputs: &[
+                TxOutTemplate::new(50_000, Some(0)),
+                TxOutTemplate::new(50_000, Some(1)),
+            ],
+            anchors: &[],
+            last_seen: None,
+            assume_canonical: true,
+        },
+        TxTemplate {
+            tx_name: "txB",
+            inputs: &[TxInTemplate::PrevTx("txA", 0)],
+            outputs: &[TxOutTemplate::new(40_000, Some(0))],
+            anchors: &[block_id!(5, "block5")],
+            last_seen: None,
+            assume_canonical: false,
+        },
+        TxTemplate {
+            tx_name: "txC",
+            inputs: &[TxInTemplate::PrevTx("txA", 1)],
+            outputs: &[TxOutTemplate::new(40_000, Some(1))],
+            anchors: &[block_id!(3, "block3")],
+            last_seen: None,
+            assume_canonical: false,
+        },
+    ];
+
+    let env = init_graph(&tx_templates);
+    let txid_a = *env.txid_to_name.get("txA").unwrap();
+    let txid_b = *env.txid_to_name.get("txB").unwrap();
+    let txid_c = *env.txid_to_name.get("txC").unwrap();
+
+    let canonical_view =
+        local_chain.canonical_view(&env.tx_graph, chain_tip, env.canonicalization_params);
+
+    assert_eq!(
+        canonical_view.tx(txid_a).unwrap().pos,
+        ChainPosition::Confirmed {
+            anchor: block_id!(3, "block3"),
+            transitively: Some(txid_c),
+        }
+    );
+    assert_eq!(
+        canonical_view.tx(txid_b).unwrap().pos,
+        ChainPosition::Confirmed {
+            anchor: block_id!(5, "block5"),
+            transitively: None,
+        }
+    );
+    assert_eq!(
+        canonical_view.tx(txid_c).unwrap().pos,
+        ChainPosition::Confirmed {
+            anchor: block_id!(3, "block3"),
+            transitively: None,
+        }
+    );
+}
