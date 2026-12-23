@@ -171,14 +171,28 @@ impl<'g, A: Anchor> ChainQuery for CanonicalViewTask<'g, A> {
                                         .then_some(desc_txid)
                                 },
                             )
-                            // ensure descendant has direct anchor
-                            .find_map(|desc_txid| {
-                                self.direct_anchors.get(&desc_txid).map(|anchor| {
-                                    ChainPosition::Confirmed {
-                                        anchor,
-                                        transitively: Some(desc_txid),
+                            // A canonical descendant may have its direct anchor either in
+                            // `direct_anchors` (when `Assumed` or transitively anchored) or in
+                            // `canonical_txs` (when directly anchored). Pick the lowest anchor.
+                            .filter_map(|desc_txid| {
+                                let anchor = self.direct_anchors.get(&desc_txid).or_else(|| {
+                                    match self.canonical_txs.get(&desc_txid) {
+                                        Some((
+                                            _,
+                                            CanonicalReason::Anchor {
+                                                anchor,
+                                                descendant: None,
+                                            },
+                                        )) => Some(anchor),
+                                        _ => None,
                                     }
-                                })
+                                })?;
+                                Some((anchor, desc_txid))
+                            })
+                            .min_by(|(a1, d1), (a2, d2)| a1.cmp(a2).then_with(|| d1.cmp(d2)))
+                            .map(|(anchor, desc_txid)| ChainPosition::Confirmed {
+                                anchor,
+                                transitively: Some(desc_txid),
                             })
                             .unwrap_or(ChainPosition::Unconfirmed {
                                 first_seen: tx_node.first_seen,
