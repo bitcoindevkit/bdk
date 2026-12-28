@@ -115,7 +115,7 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
     ///   calculating the fee on a transaction if your wallet does not own the inputs. Methods like
     ///   [`Wallet.calculate_fee`] and [`Wallet.calculate_fee_rate`] will return a
     ///   [`CalculateFeeError::MissingTxOut`] error if those `TxOut`s are not present in the
-    ///   transaction graph.
+    ///   transaction graph. Previous transactions that the server does not have are skipped.
     ///
     /// [`bdk_chain`]: ../bdk_chain/index.html
     /// [`CalculateFeeError::MissingTxOut`]: ../bdk_chain/tx_graph/enum.CalculateFeeError.html#variant.MissingTxOut
@@ -201,7 +201,7 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
     ///   calculating the fee on a transaction if your wallet does not own the inputs. Methods like
     ///   [`Wallet.calculate_fee`] and [`Wallet.calculate_fee_rate`] will return a
     ///   [`CalculateFeeError::MissingTxOut`] error if those `TxOut`s are not present in the
-    ///   transaction graph.
+    ///   transaction graph. Previous transactions that the server does not have are skipped.
     ///
     /// If the scripts to sync are unknown, such as when restoring or importing a keychain that
     /// may include scripts that have been used, use [`full_scan`] with the keychain.
@@ -653,7 +653,13 @@ impl<E: ElectrumApi> BdkElectrumClient<E> {
                 for vin in &tx.input {
                     let outpoint = vin.previous_output;
                     let vout = outpoint.vout;
-                    let prev_tx = self.fetch_tx(outpoint.txid)?;
+                    let prev_tx = match self.fetch_tx(outpoint.txid) {
+                        Ok(tx) => tx,
+                        // The server may not have this tx. Only the fee calculation needs it, so
+                        // leave the txout out instead of failing the whole sync.
+                        Err(electrum_client::Error::Protocol(_)) => continue,
+                        Err(e) => return Err(e),
+                    };
                     // Ensure server returns the expected txout.
                     let txout = prev_tx
                         .output
@@ -785,7 +791,9 @@ fn chain_update(
 mod test {
     use crate::{bdk_electrum_client::TxUpdate, electrum_client::ElectrumApi, BdkElectrumClient};
     use bdk_chain::bitcoin::Amount;
-    use bdk_chain::bitcoin::{constants, Network, OutPoint, ScriptBuf, Transaction, TxIn};
+    use bdk_chain::bitcoin::{
+        constants, hashes::Hash, Network, OutPoint, ScriptBuf, Transaction, TxIn, Txid,
+    };
     use bdk_chain::CheckPoint;
     use bdk_core::{collections::BTreeMap, spk_client::SyncRequest};
     use bdk_testenv::{anyhow, utils::new_tx, TestEnv};
@@ -812,16 +820,83 @@ mod test {
 
         assert!(coinbase_tx.is_coinbase());
 
-        // Test that `fetch_prev_txout` does not process coinbase transactions. Calling
-        // `fetch_prev_txout` on a coinbase transaction will trigger a `fetch_tx` on a transaction
-        // with a txid of all zeros. If `fetch_prev_txout` attempts to fetch this transaction, this
-        // assertion will fail.
+        // Test that `fetch_prev_txout` does not process coinbase transactions. A coinbase input
+        // spends a transaction with a txid of all zeros. The server does not have it, and missing
+        // transactions are skipped, so put a transaction in the cache under that txid. If
+        // `fetch_prev_txout` attempts to fetch it, the null outpoint's `vout` is out of range and
+        // this assertion will fail.
+        client
+            .tx_cache
+            .lock()
+            .unwrap()
+            .insert(Txid::all_zeros(), Arc::new(new_tx(0)));
         let mut tx_update = TxUpdate::default();
         tx_update.txs = vec![Arc::new(coinbase_tx)];
         assert!(client.fetch_prev_txout(&mut tx_update).is_ok());
 
         // Ensure that the txouts are empty.
         assert_eq!(tx_update.txouts, BTreeMap::default());
+    }
+
+    /// A previous tx that the server does not have must not stop us from fetching the others.
+    #[cfg(feature = "default")]
+    #[test]
+    fn test_fetch_prev_txout_skips_missing_tx() -> anyhow::Result<()> {
+        let env = TestEnv::new()?;
+        let electrum_client = electrum_client::Client::new(env.electrsd.electrum_url.as_str())?;
+        let client = BdkElectrumClient::new(electrum_client);
+
+        // The coinbase tx of a mined block is a previous tx that the server has.
+        let block_hash = env.mine_blocks(1, None)?[0];
+        env.wait_until_electrum_tip_syncs_with_bitcoind(Duration::from_secs(6))?;
+        let known_tx = env.rpc_client().get_block(block_hash)?.txdata[0].clone();
+        let known = OutPoint::new(known_tx.compute_txid(), 0);
+        let missing = OutPoint::new(Txid::from_byte_array([1; 32]), 0);
+
+        // The missing previous tx comes first, so the known one is only reached if we carry on.
+        let tx = Transaction {
+            input: [missing, known]
+                .map(|previous_output| TxIn {
+                    previous_output,
+                    ..Default::default()
+                })
+                .to_vec(),
+            ..new_tx(0)
+        };
+        let mut tx_update = TxUpdate::default();
+        tx_update.txs = vec![Arc::new(tx)];
+        client.fetch_prev_txout(&mut tx_update)?;
+
+        assert_eq!(
+            tx_update.txouts,
+            BTreeMap::from([(known, known_tx.output[0].clone())])
+        );
+        Ok(())
+    }
+
+    /// Only a missing previous tx is skipped. Connection errors must still be reported.
+    #[test]
+    fn test_fetch_prev_txout_propagates_connection_error() -> anyhow::Result<()> {
+        // A "server" that accepts connections and closes them immediately.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("tcp://{}", listener.local_addr()?);
+        std::thread::spawn(move || listener.incoming().for_each(drop));
+
+        let config = electrum_client::ConfigBuilder::new().retry(0).build();
+        let client = BdkElectrumClient::new(electrum_client::Client::from_config(&url, config)?);
+
+        let tx = Transaction {
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::from_byte_array([1; 32]), 0),
+                ..Default::default()
+            }],
+            ..new_tx(0)
+        };
+        let mut tx_update = TxUpdate::default();
+        tx_update.txs = vec![Arc::new(tx)];
+
+        assert!(client.fetch_prev_txout(&mut tx_update).is_err());
+        Ok(())
     }
 
     #[cfg(feature = "default")]
